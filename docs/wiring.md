@@ -94,11 +94,16 @@ snapped off. Pick the firmware variant to match the hardware (`scripts/build.sh 
 | `--clock` | Hardware                                                     | USB clock accuracy     |
 |-----------|--------------------------------------------------------------|------------------------|
 | `hsi`     | nothing (internal RC oscillator), default                    | ±1 %, out of spec      |
-| `xtal`    | 8 MHz crystal on X3, C33/C34 = 20 pF, R35/R37 = 0 Ω, SB16/SB50 open | in spec         |
+| `xtal`    | 8 MHz crystal on X3, C33/C34 = 20 pF, R35/R37 = 0 Ω, SB16/SB50/SB54/SB55 open | in spec |
 | `mco`     | ST-LINK attached, or its MCO wired to CN7-29 (SB55 closed)   | in spec                |
 
 With `hsi`, USB usually enumerates, but full-speed USB requires ±0.25 %, so expect occasional
 enumeration or transfer problems. Fit the crystal for permanent use.
+
+This board is **MB1136 C-02** (sticker on the bottom), configured for the ST-LINK MCO: SB16, SB50
+and SB54 closed, SB55 open, R35/R37 not fitted. For `hsi` nothing has to change: PF0 is unused and
+the cut MCO trace on it does no harm. For `xtal`, open SB16, SB50 and SB54 (UM1724, "OSC clock
+supply"). For `mco` over a wire, close SB55 so that CN7-29 reaches PF0.
 
 ## Programming and logs (snapped-off ST-LINK over wires)
 
