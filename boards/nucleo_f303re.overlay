@@ -1,0 +1,92 @@
+/*
+ * can-car: NUCLEO-F303RE as a dual-channel gs_usb (SocketCAN) adapter.
+ *
+ *   channel 0 (can0 in Linux) - bxCAN  + SN65HVD230 (VP230) -> OBD2 pins 6/14 (HS-CAN 500k)
+ *   channel 1 (can1 in Linux) - MCP2515 + TJA1050 via SPI2   -> OBD2 pins 3/11 (MS-CAN 125k)
+ *
+ * Wiring: see docs/wiring.md. Bitrates are chosen on the host (ip link), not here.
+ *
+ * Used together with CANnectivity's app.overlay (EXTRA_DTC_OVERLAY_FILE).
+ */
+
+#include <zephyr/dt-bindings/gpio/gpio.h>
+
+/ {
+	cannectivity: cannectivity {
+		compatible = "cannectivity";
+		timestamp-counter = <&counter2>;
+
+		hs_can: channel0 {
+			compatible = "cannectivity-channel";
+			can-controller = <&can1>;
+			activity-leds = <&green_led_2>;
+		};
+
+		ms_can: channel1 {
+			compatible = "cannectivity-channel";
+			can-controller = <&mcp2515>;
+		};
+	};
+};
+
+/* SPI1 SCK shares PA5 with the user LED, which we use as HS-CAN activity LED. */
+&spi1 {
+	status = "disabled";
+};
+
+/* PB8/PB9 are used by bxCAN, not I2C. */
+&i2c1 {
+	status = "disabled";
+};
+
+/* HS-CAN: CAN_RX = PB8 (Arduino D15), CAN_TX = PB9 (Arduino D14). Pins set by the board. */
+&can1 {
+	status = "okay";
+
+	can-transceiver {
+		max-bitrate = <1000000>;
+	};
+};
+
+/*
+ * MS-CAN: MCP2515 module on SPI2 (morpho CN10).
+ *   SCK  PB13, MISO PB14, MOSI PB15, CS PB12, INT PA8 (Arduino D7)
+ */
+&spi2 {
+	pinctrl-0 = <&spi2_sck_pb13 &spi2_miso_pb14 &spi2_mosi_pb15>;
+	pinctrl-names = "default";
+	cs-gpios = <&gpiob 12 GPIO_ACTIVE_LOW>;
+	status = "okay";
+
+	mcp2515: can@0 {
+		compatible = "microchip,mcp2515";
+		reg = <0>;
+		spi-max-frequency = <8000000>;
+		int-gpios = <&gpioa 8 GPIO_ACTIVE_LOW>;
+		/* Crystal on the MCP2515 module. Most cheap modules use 8 MHz; some use 16 MHz. */
+		osc-freq = <8000000>;
+		status = "okay";
+
+		can-transceiver {
+			max-bitrate = <1000000>;
+		};
+	};
+};
+
+/* Native USB FS: D- = PA11, D+ = PA12. Needs an external 1.5 kOhm pull-up D+ -> 3V3. */
+zephyr_udc0: &usb {
+	pinctrl-0 = <&usb_dm_pa11 &usb_dp_pa12>;
+	pinctrl-names = "default";
+	status = "okay";
+};
+
+/* 32-bit TIM2 at 1 MHz for hardware timestamps (APB1 timer clock = 72 MHz). */
+&timers2 {
+	status = "okay";
+	st,prescaler = <71>;
+
+	counter2: counter2 {
+		compatible = "st,stm32-counter";
+		status = "okay";
+	};
+};

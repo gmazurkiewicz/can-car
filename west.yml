@@ -1,0 +1,30 @@
+# can-car: dual-channel (HS-CAN + MS-CAN) USB-CAN adapter for OBD2 diagnostics.
+#
+# This repository is the west manifest. External dependencies are pinned to
+# exact commits; bump them deliberately (edit the revisions, then `west update`).
+
+manifest:
+  version: "1.2"
+
+  remotes:
+    - name: zephyrproject-rtos
+      url-base: https://github.com/zephyrproject-rtos
+    - name: cannectivity
+      url-base: https://github.com/CANnectivity
+
+  projects:
+    - name: zephyr
+      remote: zephyrproject-rtos
+      revision: e642f1831c70a4596f5187e4c2b25f8e8e7cf5a4
+      import:
+        name-allowlist:
+          - cmsis_6
+          - hal_stm32
+
+    - name: cannectivity
+      remote: cannectivity
+      revision: 06855d9f48b51df15c317849f62fe2f942b0b03e
+      path: cannectivity
+
+  self:
+    path: can-car
