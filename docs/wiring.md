@@ -69,18 +69,52 @@ jumper** before connecting to the car. Check with a multimeter between the CAN H
 of the unpowered module: with the jumper off it should read open (kΩ range or more), not 120 Ω.
 If it still reads 120 Ω, desolder R5.
 
-## USB (native, to the laptop)
+## USB and power (native USB, one cable to the laptop)
 
-| Cut USB cable  | NUCLEO-F303RE                 |
-|----------------|-------------------------------|
-| D− (white)     | PA11 (CN10-14)                |
-| D+ (green)     | PA12 (CN10-12)                |
-| GND (black)    | GND                           |
-| VBUS (red)     | not connected                 |
+This setup assumes the ST-LINK part of the NUCLEO is snapped off. The native USB cable both powers
+the board and carries the gs_usb traffic.
 
-Add a **1.5 kΩ resistor between PA12 (D+) and 3V3**: the STM32F303 has no internal D+ pull-up.
+| Cut USB cable  | NUCLEO-F303RE                          |
+|----------------|----------------------------------------|
+| VBUS (red)     | E5V (CN7-6)                            |
+| GND (black)    | GND (CN7-8, -19, -20)                  |
+| D− (white)     | PA11 (CN10-14)                         |
+| D+ (green)     | PA12 (CN10-12)                         |
 
-Power and programming go through the ST-LINK connector (a second USB cable to the laptop).
+- Add a **1.5 kΩ resistor between PA12 (D+) and 3V3**: the STM32F303 has no internal D+ pull-up.
+- Put **JP5 on E5V (pins 2–3)** permanently. U5V came from the ST-LINK USB, which is gone.
+- The MCP2515 module takes 5 V from **+5V (CN7-18)**, which is an output when the board runs from
+  E5V. Total draw is roughly 150 mA; the firmware reports 250 mA to the host.
+
+## Clock
+
+The board's 8 MHz HSE normally comes from the ST-LINK MCO, which is lost when the ST-LINK part is
+snapped off. Pick the firmware variant to match the hardware (`scripts/build.sh --clock ...`):
+
+| `--clock` | Hardware                                                     | USB clock accuracy     |
+|-----------|--------------------------------------------------------------|------------------------|
+| `hsi`     | nothing (internal RC oscillator), default                    | ±1 %, out of spec      |
+| `xtal`    | 8 MHz crystal on X3, C33/C34 = 20 pF, R35/R37 = 0 Ω, SB16/SB50 open | in spec         |
+| `mco`     | ST-LINK attached, or its MCO wired to CN7-29 (SB55 closed)   | in spec                |
+
+With `hsi`, USB usually enumerates, but full-speed USB requires ±0.25 %, so expect occasional
+enumeration or transfer problems. Fit the crystal for permanent use.
+
+## Programming and logs (snapped-off ST-LINK over wires)
+
+Remove **both CN2 jumpers** on the ST-LINK part, then wire its SWD header CN4 to the target:
+
+| ST-LINK CN4      | NUCLEO-F303RE CN7                 |
+|------------------|-----------------------------------|
+| 1 VDD_TARGET     | 16 (+3V3), voltage sense only     |
+| 2 SWCLK          | 15 (PA14)                         |
+| 3 GND            | 19 or 20 (GND)                    |
+| 4 SWDIO          | 13 (PA13)                         |
+| 5 NRST           | 14 (RESET)                        |
+| 6 SWO            | not connected (PB3 is SPI SCK)    |
+
+The ST-LINK is powered from its own USB cable; the target from the native USB cable. The ST-LINK
+is only needed for flashing (`scripts/flash.sh`) and for logs of a debug build (`scripts/rtt.sh`).
 
 ## OBD2
 

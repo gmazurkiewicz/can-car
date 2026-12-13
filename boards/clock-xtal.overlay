@@ -1,0 +1,9 @@
+/*
+ * Clock variant: 8 MHz crystal fitted on X3 (C33/C34 = 20 pF, R35/R37 = 0 Ohm,
+ * SB16/SB50 open), see UM1724 "OSC clock supply". Required for in-spec USB when the
+ * ST-LINK part is snapped off.
+ */
+
+&clk_hse {
+	/delete-property/ hse-bypass;
+};

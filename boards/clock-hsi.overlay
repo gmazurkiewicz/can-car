@@ -1,0 +1,23 @@
+/*
+ * Clock variant: internal HSI 8 MHz RC oscillator, no external clock.
+ *
+ * For a NUCLEO-F303RE with the ST-LINK part snapped off (no 8 MHz MCO) and no X3 crystal.
+ * PLL = HSI / 1 * 9 = 72 MHz, USB = PLL / 1.5 = 48 MHz (same as the board default).
+ *
+ * HSI is +-1 % accurate; full-speed USB requires +-0.25 %. Enumeration usually works, but
+ * it is out of spec and may be unreliable. CAN is fine with this accuracy.
+ */
+
+&clk_hse {
+	status = "disabled";
+};
+
+&clk_hsi {
+	status = "okay";
+};
+
+&pll {
+	prediv = <1>;
+	mul = <9>;
+	clocks = <&clk_hsi>;
+};

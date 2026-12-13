@@ -17,9 +17,13 @@ Zephyr and CANnectivity are fetched from upstream, pinned to exact commits in `w
 west.yml                     manifest: dependencies pinned to commits
 boards/nucleo_f303re.overlay pins and channels (devicetree)
 boards/nucleo_f303re.conf    Kconfig options
+boards/clock-*.overlay       clock variants (hsi, xtal; mco = board default)
+boards/debug-rtt.conf        debug variant: logs over SEGGER RTT
 scripts/build.sh             build the firmware
-scripts/flash.sh             flash via the ST-LINK mass-storage drive
+scripts/flash.sh             flash via the ST-LINK mass-storage drive or west flash
+scripts/rtt.sh               read firmware logs (debug build) through the ST-LINK
 scripts/can-up.sh            configure can0/can1 on Linux
+scripts/can-status.sh        live bus state and error counters
 docs/wiring.md               wiring
 ```
 
@@ -30,7 +34,7 @@ flashing, debugging and using the adapter):
 
 ```bash
 sudo apt install cmake ninja-build gcc device-tree-compiler gperf \
-	can-utils openocd stlink-tools dfu-util
+	can-utils openocd stlink-tools dfu-util netcat-openbsd
 ```
 
 Python tooling is installed with [uv](https://docs.astral.sh/uv/) (or `python3-venv` + `pip`).
@@ -54,16 +58,33 @@ can-car-ws/
 ├── can-car/        this repository
 ├── cannectivity/
 ├── zephyr/
-├── modules/hal/... (cmsis_6, stm32)
+├── modules/        (cmsis_6, hal_stm32, segger)
 └── build/
 ```
 
 ## Build and flash
 
 ```bash
-can-car/scripts/build.sh
-can-car/scripts/flash.sh
+can-car/scripts/build.sh                    # default: --clock hsi, release
+can-car/scripts/build.sh --clock xtal       # 8 MHz crystal fitted on X3
+can-car/scripts/build.sh --debug            # logs over SEGGER RTT
+can-car/scripts/flash.sh                    # flashes the last build (build/latest)
 ```
+
+Clock variants and the SWD wiring for a snapped-off ST-LINK are in [docs/wiring.md](docs/wiring.md).
+
+## Firmware logs
+
+The release build has no logging. For troubleshooting (USB enumeration, MCP2515 init, CAN
+errors), build with `--debug` and read the logs over SWD with the ST-LINK; no UART is needed:
+
+```bash
+can-car/scripts/build.sh --debug && can-car/scripts/flash.sh
+can-car/scripts/rtt.sh
+```
+
+When nothing reads RTT, the firmware drops log messages instead of blocking, so a debug build also
+runs without the ST-LINK attached.
 
 ## Usage on Linux
 
@@ -81,6 +102,17 @@ echo "01 0C" | isotpsend -s 7E0 -d 7E8 can0
 ```
 
 For your own processing: `python-can`, `can-isotp`, `udsoncan`, `cantools`.
+
+## Bus monitoring
+
+Bus state and error counters reach Linux through gs_usb; no debugger is needed:
+
+```bash
+can-car/scripts/can-status.sh                 # live: state, TEC/REC, error and drop counters
+candump -e any,0~0,#FFFFFFFF                  # error frames (state changes) as they happen
+canbusload can0@500000 can1@125000 -r -t -b   # bus load per interface
+cansniffer -c can0                            # changing IDs at a glance
+```
 
 ## Safety
 
