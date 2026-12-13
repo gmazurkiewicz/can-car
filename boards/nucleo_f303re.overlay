@@ -2,7 +2,7 @@
  * can-car: NUCLEO-F303RE as a dual-channel gs_usb (SocketCAN) adapter.
  *
  *   channel 0 (can0 in Linux) - bxCAN  + SN65HVD230 (VP230) -> OBD2 pins 6/14 (HS-CAN 500k)
- *   channel 1 (can1 in Linux) - MCP2515 + TJA1050 via SPI2   -> OBD2 pins 3/11 (MS-CAN 125k)
+ *   channel 1 (can1 in Linux) - MCP2515 + TJA1050 via SPI1   -> OBD2 pins 3/11 (MS-CAN 125k)
  *
  * Wiring: see docs/wiring.md. Bitrates are chosen on the host (ip link), not here.
  *
@@ -29,11 +29,6 @@
 	};
 };
 
-/* SPI1 SCK shares PA5 with the user LED, which we use as HS-CAN activity LED. */
-&spi1 {
-	status = "disabled";
-};
-
 /* PB8/PB9 are used by bxCAN, not I2C. */
 &i2c1 {
 	status = "disabled";
@@ -49,21 +44,35 @@
 };
 
 /*
- * MS-CAN: MCP2515 module on SPI2 (morpho CN10).
- *   SCK  PB13, MISO PB14, MOSI PB15, CS PB12, INT PA8 (Arduino D7)
+ * MS-CAN: MCP2515 module on SPI1, remapped to 5 V tolerant (FT) pins.
+ *   SCK  PB3 (Arduino D3), MISO PB4 (D5), MOSI PB5 (D4), CS PB6 (D10), INT PA8 (D7)
+ *
+ * The module runs from 5 V (its TJA1050 needs it), so the MCP2515 wants
+ * VIH >= 0.7 * VDD = 3.5 V on SCK/SI/CS. The STM32 outputs are therefore
+ * open-drain with external 1 kOhm pull-ups to 5 V. SO and INT are 5 V push-pull
+ * outputs read directly by FT pins. Do not use PB12..PB15: they are TTa (3.3 V only).
  */
-&spi2 {
-	pinctrl-0 = <&spi2_sck_pb13 &spi2_miso_pb14 &spi2_mosi_pb15>;
+&spi1_sck_pb3 {
+	drive-open-drain;
+};
+
+&spi1_mosi_pb5 {
+	drive-open-drain;
+};
+
+&spi1 {
+	pinctrl-0 = <&spi1_sck_pb3 &spi1_miso_pb4 &spi1_mosi_pb5>;
 	pinctrl-names = "default";
-	cs-gpios = <&gpiob 12 GPIO_ACTIVE_LOW>;
+	cs-gpios = <&gpiob 6 (GPIO_ACTIVE_LOW | GPIO_OPEN_DRAIN)>;
 	status = "okay";
 
 	mcp2515: can@0 {
 		compatible = "microchip,mcp2515";
 		reg = <0>;
-		spi-max-frequency = <8000000>;
+		/* Limited by the RC rise time of the open-drain pull-ups. */
+		spi-max-frequency = <1000000>;
 		int-gpios = <&gpioa 8 GPIO_ACTIVE_LOW>;
-		/* Crystal on the MCP2515 module. Most cheap modules use 8 MHz; some use 16 MHz. */
+		/* 8.000 MHz crystal on the CEPARK module (some other modules use 16 MHz). */
 		osc-freq = <8000000>;
 		status = "okay";
 
