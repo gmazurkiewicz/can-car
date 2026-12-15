@@ -8,19 +8,25 @@ The firmware is [CANnectivity](https://github.com/CANnectivity/cannectivity) (Ze
 speaks the **gs_usb** protocol, which Linux supports natively (`gs_usb` kernel module). The two
 channels show up in SocketCAN as `can0` (HS) and `can1` (MS): no drivers to install and no `slcand`.
 
-This repository is a **west manifest**: it only holds the board configuration, scripts and docs.
-Zephyr and CANnectivity are fetched from upstream, pinned to exact commits in `west.yml`.
+This repository is a **west manifest**: it holds the board configuration, a thin application,
+scripts and docs. Zephyr and CANnectivity are fetched from upstream, pinned to exact commits in
+`west.yml`. The application in `app/` builds CANnectivity's sources with its own `main()`:
+
+- A channel whose controller fails to initialize (MCP2515 missing, miswired, no pull-ups) is left
+  out; the other channel and USB still work. With only HS-CAN working, it is still `can0`.
+- A boot report on the log (debug build) and fault codes on the status LED.
 
 ## Layout
 
 ```
 west.yml                     manifest: dependencies pinned to commits
+app/                         firmware application (CANnectivity sources + own main, status LED)
 boards/nucleo_f303re.overlay pins and channels (devicetree)
 boards/nucleo_f303re.conf    Kconfig options
 boards/clock-*.overlay       clock variants (hsi, xtal; mco = board default)
 boards/debug-rtt.conf        debug variant: logs over SEGGER RTT
 scripts/build.sh             build the firmware
-scripts/flash.sh             flash via the ST-LINK mass-storage drive or west flash
+scripts/flash.sh             flash via the ST-LINK mass-storage drive, else openocd
 scripts/rtt.sh               read firmware logs (debug build) through the ST-LINK
 scripts/can-up.sh            configure can0/can1 on Linux
 scripts/can-status.sh        live bus state and error counters
@@ -84,7 +90,37 @@ can-car/scripts/rtt.sh
 ```
 
 When nothing reads RTT, the firmware drops log messages instead of blocking, so a debug build also
-runs without the ST-LINK attached.
+runs without the ST-LINK attached. Messages are written immediately (not by a log thread), so the
+log shows how far the firmware got even if it stops early. Boot messages written before `rtt.sh`
+connects may be lost; reset the board with `rtt.sh` running to see them.
+
+A boot with the MCP2515 missing looks like this:
+
+```
+<err> spi_stm32: Timeout waiting for transfer complete
+<err> can_mcp2515: Soft-reset failed
+<inf> can_car: can-car firmware 1.6.0-can-car (CANnectivity app), variant hsi-debug, core clock 72000000 Hz
+<inf> can_car: ch0 (channel0, can@40006400): OK, gs_usb channel 0
+<err> can_car: ch1 (channel1, can@0): controller FAILED to initialize, channel disabled (see the driver error above)
+<inf> can_car: USB started with 1 of 2 CAN channel(s); waiting for the host
+```
+
+## Status LED
+
+LD2 (green, PA5) shows the firmware state in both the release and the debug build:
+
+| LED                                   | Meaning                                                  |
+|---------------------------------------|----------------------------------------------------------|
+| short flash every 2 s                 | running, no fault                                        |
+| extra short flashes                   | CAN frames received or sent                              |
+| 1 blink, pause                        | HS-CAN controller (bxCAN) failed to initialize           |
+| 2 blinks, pause                       | MS-CAN controller (MCP2515 / SPI) failed to initialize   |
+| 3 blinks, pause                       | USB / gs_usb failed to start                             |
+| 4 blinks, pause                       | a started channel is error-passive or bus-off            |
+| off                                   | no power, firmware not running, or hung before `main()`  |
+
+With several faults, the lowest code is shown. Codes 1–3 last until reset; code 4 clears when the
+bus recovers or the interface is brought down. The cause is in the debug build's log.
 
 ## Usage on Linux
 

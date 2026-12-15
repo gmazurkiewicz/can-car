@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build the CANnectivity firmware for NUCLEO-F303RE with can-car's board overlay.
+# Build the can-car firmware (app/: CANnectivity with can-car's main and status LED) for NUCLEO-F303RE.
 #
 # Usage: scripts/build.sh [--clock hsi|mco|xtal] [--debug] [extra west build args]
 #   --clock hsi   internal RC oscillator (default; ST-LINK part snapped off, no crystal)
@@ -43,7 +43,8 @@ fi
 [ -f "$TOP/.venv/bin/activate" ] && source "$TOP/.venv/bin/activate"
 cd "$TOP"
 
-west build -p auto -b "$BOARD" -d "$BUILD_DIR" cannectivity/app "$@" -- \
+west build -p auto -b "$BOARD" -d "$BUILD_DIR" "$REPO/app" "$@" -- \
+	-DCAN_CAR_VARIANT="$(basename "$BUILD_DIR")" \
 	-DEXTRA_DTC_OVERLAY_FILE="$OVERLAYS" \
 	-DEXTRA_CONF_FILE="$CONFS" \
 	"${EXTRA_CMAKE[@]}"

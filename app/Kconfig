@@ -1,0 +1,24 @@
+# can-car firmware options, followed by CANnectivity's (which sources Kconfig.zephyr).
+#
+# SPDX-License-Identifier: Apache-2.0
+
+menu "can-car"
+
+config CAN_CAR_STATUS_LED
+	bool "Status LED"
+	default y
+	depends on $(dt_alias_enabled,status-led)
+	select GPIO
+	help
+	  Drive the LED with the "status-led" devicetree alias: a short heartbeat when everything is fine,
+	  short flashes on CAN activity, and a blink code (N blinks, pause) for the lowest active
+	  fault. See "Status LED" in README.md.
+
+config CAN_CAR_STATUS_LED_THREAD_STACK_SIZE
+	int "Status LED thread stack size"
+	default 512
+	depends on CAN_CAR_STATUS_LED
+
+endmenu
+
+rsource "../../cannectivity/app/Kconfig"

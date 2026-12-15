@@ -1,0 +1,7 @@
+# can-car firmware version (USB bcdDevice, boot report). Numbers follow the CANnectivity release the
+# app is based on (cannectivity/app/VERSION); EXTRAVERSION marks can-car's build.
+VERSION_MAJOR = 1
+VERSION_MINOR = 6
+PATCHLEVEL = 0
+VERSION_TWEAK = 0
+EXTRAVERSION = can-car

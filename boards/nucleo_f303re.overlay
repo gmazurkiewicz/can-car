@@ -7,11 +7,19 @@
  * Wiring: see docs/wiring.md. Bitrates are chosen on the host (ip link), not here.
  *
  * Used together with CANnectivity's app.overlay (EXTRA_DTC_OVERLAY_FILE).
+ *
+ * If a channel's controller fails to initialize (e.g. MCP2515 missing), can-car's app leaves that
+ * channel out and the others shift down: with only HS-CAN working, Linux still sees it as can0.
  */
 
 #include <zephyr/dt-bindings/gpio/gpio.h>
 
 / {
+	aliases {
+		/* LD2: heartbeat, CAN activity and fault blink codes (can-car app, see README.md) */
+		status-led = &green_led_2;
+	};
+
 	cannectivity: cannectivity {
 		compatible = "cannectivity";
 		timestamp-counter = <&counter2>;
@@ -19,7 +27,6 @@
 		hs_can: channel0 {
 			compatible = "cannectivity-channel";
 			can-controller = <&can1>;
-			activity-leds = <&green_led_2>;
 		};
 
 		ms_can: channel1 {
