@@ -31,6 +31,7 @@ scripts/rtt.sh               read firmware logs (debug build) through the ST-LIN
 scripts/can-up.sh            configure can0/can1 on Linux
 scripts/can-status.sh        live bus state and error counters
 docs/wiring.md               wiring
+enclosure/                   3D-printable enclosure (OpenSCAD source, STL files)
 ```
 
 ## Prerequisites
