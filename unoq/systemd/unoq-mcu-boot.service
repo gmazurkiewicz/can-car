@@ -1,0 +1,20 @@
+# Start the STM32U585 from its flash at boot.
+#
+# The stock arduino-router unit drives BOOT0 low before it starts. With the
+# router disabled nothing does, BOOT0 floats high, and after a power cycle the
+# MCU runs the ST ROM bootloader instead of the can-car firmware.
+# gpiochip1 line 37 = BOOT0, line 38 = NRST (active low).
+[Unit]
+Description=Boot the STM32U585 from flash (BOOT0 low, reset pulse)
+After=local-fs.target
+Before=canlinkd.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/bin/gpioset -c /dev/gpiochip1 -t0 37=0
+ExecStart=/usr/bin/gpioset -c /dev/gpiochip1 -t0 38=0
+ExecStart=/usr/bin/gpioset -c /dev/gpiochip1 -t0 38=1
+
+[Install]
+WantedBy=multi-user.target

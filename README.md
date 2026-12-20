@@ -31,8 +31,13 @@ scripts/flash.sh             flash via the ST-LINK mass-storage drive, else open
 scripts/rtt.sh               read firmware logs (debug build) through the ST-LINK
 scripts/can-up.sh            configure can0/can1 on Linux
 scripts/can-status.sh        live bus state and error counters
+scripts/unoq-flash.sh        UNO Q: flash a Zephyr ELF over SSH with the board's own OpenOCD
+scripts/unoq-rtt.sh          UNO Q: read firmware logs over RTT through the board's OpenOCD
 docs/wiring.md               wiring
+docs/uno-q-architecture.md   design draft: Arduino UNO Q version (STM32 + Linux + AI agent)
+docs/reference/uno-q/        UNO Q reference notes (fetch.sh downloads the official PDFs)
 enclosure/                   3D-printable enclosure (OpenSCAD source, STL files)
+unoq/                        UNO Q: DKMS package (vcan, can-isotp), systemd units
 ```
 
 ## Prerequisites

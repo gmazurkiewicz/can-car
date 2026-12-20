@@ -1,0 +1,518 @@
+# can-car on Arduino UNO Q: architecture and assumptions
+
+Status: design draft, nothing implemented yet. Hardware facts come from the official UNO Q documents,
+summarized with sources in [reference/uno-q/README.md](reference/uno-q/README.md). Items marked
+**(verify)** have not been confirmed on a real board or car yet.
+
+## 1. Goal
+
+A self-contained diagnostic module for a **Mazda CX-5 KF (2017)**:
+
+- An Arduino UNO Q with a CAN transceiver plugs into the OBD2 port.
+- It connects to the internet over Wi-Fi, and an AI agent running on it diagnoses the car.
+- It can also capture all of the traffic on the bus (full sniffer), not only diagnostic requests and
+  responses.
+- Scripts see the same SocketCAN interfaces (`can0` = HS-CAN, `can1` = MS-CAN) as with the
+  NUCLEO-F303RE gs_usb adapter, so the diagnostic code runs unchanged on a laptop with the NUCLEO
+  or on the UNO Q.
+
+Development happens over **SSH into the UNO Q**. The Linux side flashes, debugs and reads logs from
+the STM32 through its own SWD lines. No separate debug probe is needed, and Claude Code (or a
+developer) has full control of both processors from one SSH session.
+
+## 2. CAN buses on the CX-5 KF and channel count
+
+| Bus    | Bit rate   | OBD2 pins  | Needed for                                                         |
+|--------|------------|------------|--------------------------------------------------------------------|
+| HS-CAN | 500 kbit/s | 6 / 14     | All legislated OBD2 services; PCM, TCM, ABS/DSC, SRS and other powertrain/chassis modules |
+| MS-CAN | 125 kbit/s | 3 / 11 **(verify)** | Body and comfort modules (instrument cluster, rear body control module, climate, audio) |
+
+- **OBD2 alone needs only HS-CAN.**
+- A full Mazda module scan (as IDS/MDARS or FORScan do) also needs MS-CAN, because there is no gateway that
+  exposes the MS-CAN modules on HS-CAN.
+- Verify the MS-CAN pins on the car before connecting anything: with the ignition on, pins 3 and 11
+  should idle near 2.5 V. With the ignition off and the battery disconnected, they should read about
+  60 Ω between them.
+
+Diagnostics are sequential, so the two buses do not have to be read at the same time. The
+STM32U585 has a **single FDCAN controller**. Assumptions:
+
+1. **Phase 1: one channel (HS-CAN only).**
+2. **MS-CAN:** the same FDCAN and transceiver, with a DPDT signal relay that moves CANH/CANL
+   between pins 6/14 and 3/11. The bit rate changes with the relay. Only one bus is active at a time.
+3. **Option for simultaneous capture of both buses:** an MCP2515 on the MCU's SPI2 (JSPI header),
+   the way the NUCLEO does it today.
+
+The protocol and the Linux side carry a channel number in every frame from the start, so options
+2 and 3 need no protocol change.
+
+## 3. Overview
+
+```
+ ┌─────────────────────────── QRB2210, Debian Linux ───────────────────────────┐
+ │                                                                             │
+ │  agent (LLM + tool use, Wi-Fi) ──► cx5diag tools (MCP server / Python API)  │
+ │                                       │  safety gate, decoded JSON results  │
+ │  sniffer / logger / web UI            │                                     │
+ │        │                    cx5diag library: udsoncan, ISO-TP, OBD2 PIDs,   │
+ │        │                    DTC decoding, cantools + DBC                    │
+ │        ▼                              ▼                                     │
+ │     ─────────────── SocketCAN: can0 (HS), can1 (MS) ───────────────         │
+ │                                ▲                                            │
+ │                     canlinkd (user-space daemon)                            │
+ │                     owns the MCU link, bridges frames <-> vcan,             │
+ │                     control socket for bit rate / mode / bus status         │
+ │                                │  /dev/ttyHSx, 2-4 Mbaud, RTS/CTS           │
+ │  openocd (SWD) ── flash / debug / RTT logs ──┐                              │
+ └────────────────────────────────┼─────────────┼──────────────────────────────┘
+                     LPUART1      │             │ SWDIO/SWCLK/NRST/BOOT0
+ ┌────────────────────────────────┼─────────────┼──────────────────────────────┐
+ │  STM32U585, Zephyr firmware ("canlink")                                     │
+ │  UART link (DMA, COBS frames) ◄─► ring buffers ◄─► FDCAN1 ── transceiver ── OBD2
+ │  timestamps, HW filters, TX queue with confirmation, bus state, watchdog    │
+ └─────────────────────────────────────────────────────────────────────────────┘
+```
+
+Split of responsibilities:
+
+| STM32U585 (real time)                                    | Linux (everything else)                       |
+|----------------------------------------------------------|-----------------------------------------------|
+| FDCAN1 bit timing, modes (listen-only, normal, loopback) | SocketCAN interfaces for all tools            |
+| Hardware RX timestamps (1 µs)                            | ISO-TP (kernel `can-isotp`, or the Python can-isotp library) |
+| Hardware acceptance filters                              | UDS / OBD2 logic, decoding, databases         |
+| TX queue, TX confirmation (echo after the frame is on the bus) | Agent, UI, logging, network                   |
+| Bus state: error-active/passive, bus-off, TEC/REC, overruns | Flashing and debugging the MCU (OpenOCD)      |
+| Bus-select relay (phase 2)                               |                                               |
+| Host watchdog: stop transmitting if Linux goes silent    |                                               |
+
+The MCU firmware knows nothing about UDS or OBD2. It is a reliable frame pipe with honest error
+reporting: the same role CANnectivity plays on the NUCLEO.
+
+## 4. Hardware
+
+| Part               | Choice                                                                  |
+|--------------------|-------------------------------------------------------------------------|
+| CAN controller     | STM32U585 FDCAN1: TX = PA12 (D4), RX = PA11 (D5), 3.3 V                  |
+| Transceiver        | 3.3 V type, e.g. the SN65HVD230 module already used on the NUCLEO. **Remove its 120 Ω termination** |
+| MS-CAN switching   | Phase 2: DPDT signal relay driven from an MCU GPIO through a transistor  |
+| Power              | **USB-C power bank** (5 V; the board asks for 5 V / 3 A over USB PD). Not powered from OBD2 pin 16 |
+| Ground             | Transceiver GND to OBD2 pin 5 (signal ground), also pin 4 (chassis ground) |
+| MCU link           | Internal: LPUART1 with RTS/CTS (phase 1), SPI3 (option)                  |
+
+Power notes:
+
+- A power bank keeps the module independent of the car: cranking dips, load dumps and
+  battery drain with the ignition off do not apply, and the module runs on the bench the same
+  way as in the car.
+- The ground connection to the OBD2 port is still required. Without it the transceiver has no
+  common reference with the car's CAN bus, and the battery-powered board floats.
+- Use a power bank that can deliver 3 A at 5 V. A weaker one may let the board brown out during
+  Wi-Fi bursts (the datasheet warns that brief dips can cause resets). Some power banks switch off
+  at low load; the UNO Q draws enough in normal use, but check this if the module will idle.
+- Powering from the car (VIN accepts 7–24 V, on-board buck) remains possible later. It would need
+  a fuse, reverse-polarity protection, a TVS diode for load dump, and power management when
+  parked.
+
+## 4a. The board as found (phase 0, 2026-12-20/21)
+
+Read over SSH from a stock UNO Q (4 GB variant, host `unoq`, user `arduino`), then again after the
+user updated the system packages (kernel 7.0.0 → 7.2.11).
+
+| Item            | Finding                                                                      |
+|-----------------|------------------------------------------------------------------------------|
+| OS / kernel     | Debian 13 (trixie), kernel **`7.2.11-arduino1+`** (Arduino build, metapackage `linux-image-arduino`; was `7.0.0-g122c2c22d838`), Python 3.13 |
+| Storage         | root and `/home` on one 9.8 GB partition, **full after the update (~70 MB free)**. Largest items: App Lab Docker images (2.3 GB, 1.6 GB unused), three installed kernels with modules (~260 MB), apt cache (94 MB) |
+| Privileges      | `arduino` is in `sudo` (with a password), `dialout` and `gpiod`; no passwordless sudo, so system changes are done by the user |
+| MCU UART        | **`/dev/ttyHS1`** (`qcom,geni-uart` at `4a88000`), `root:dialout 0660`. Held by `arduino-router` at 115200 baud |
+| MCU SPI         | **`/dev/spidev0.0`** (GENI SPI at `4a94000`, devicetree compatible `arduino,unoq-mcu`), `root:root 0600` |
+| Router services | `arduino-router.service` (owns `/dev/ttyHS1`), `arduino-router-serial.service` (requires it), `arduino-app-cli.service` (wants it) |
+| MCU control GPIOs | gpiochip1: line 25 SWDIO, line 26 SWCLK, line 38 NRST, active low (from the OpenOCD config); **line 37 BOOT0** (confirmed: with it high the MCU runs the ST ROM bootloader at 0x0BF9xxxx); line 70 is driven high once the router is ready |
+| OpenOCD         | `/opt/openocd/bin/openocd` 0.12.0+dev, `linuxgpiod` bit-banged SWD, config `/opt/openocd/openocd_gpiod.cfg` (sources `stm32u5x.cfg`); `arduino-debug` = that config + `reset_config srst_only srst_push_pull; init` |
+| Arduino flash layout | Zephyr loader at 0x08000000, sketch at 0x08100000 (`flash_sketch.cfg` in the Arduino zephyr core 1.1.0) |
+| Kernel CAN      | `CONFIG_CAN`, `CAN_RAW`, `CAN_BCM`, `CAN_GW`, `CAN_DEV` as modules; 7.2.11 adds `CAN_SLCAN` and `CAN_GS_USB`. **Not built: `CAN_VCAN`, `CAN_VXCAN`, `CAN_ISOTP`, `CAN_J1939`**. Module signing is not enabled |
+| Kernel headers  | `linux-headers-<version>` per kernel from Arduino's apt repository; there is no headers metapackage following `linux-image-arduino` |
+| Installed by the user | `can-utils`, `dkms`, `build-essential`, `linux-headers-7.2.11-arduino1+`; arduino-router disabled and masked |
+| Phase 0 results | Zephyr blinky built on the PC, flashed and verified with `scripts/unoq-flash.sh` in ~5 s; GDB over an SSH tunnel (breakpoint on `main`, stepping); RTT console read with `scripts/unoq-rtt.sh`; `vcan` and `can-isotp` installed with DKMS, `ip link add ... type vcan` and ISO-TP sockets work; `unoq-mcu-boot.service` enabled |
+| Disk after cleanup | 1.9 GB free (80 % used) |
+
+Consequences for the design:
+
+- The `vcan` + `canlinkd` plan (section 6.1) needs **out-of-tree modules**. `vcan.c` and `can-isotp`
+  are taken from the v7.0 kernel sources, built against the matching headers and packaged with
+  DKMS so they are rebuilt on kernel updates (section 6.2).
+- The arduino user can flash and debug the MCU without sudo (`gpiod` group) and can open
+  `/dev/ttyHS1` (`dialout`). Only disabling the router, installing packages and loading modules
+  need sudo.
+- Disk space is tight: free space first (unused Docker images, old kernels, apt cache), keep
+  captures and build trees small, or move them to an external drive.
+- With the router disabled, nothing drives BOOT0 low at boot, so after a power cycle the MCU
+  would start the ROM bootloader. `unoq/systemd/unoq-mcu-boot.service` drives BOOT0 low and pulses
+  NRST at boot; the flash script does the same before flashing.
+
+## 5. MCU ↔ Linux link
+
+### 5.1 Why not Arduino Bridge
+
+Bridge (arduino-router, MessagePack-RPC) suits occasional function calls. It is a poor fit for a
+frame stream:
+
+- per-call overhead,
+- no flow control semantics,
+- tied to the Arduino core, while this firmware is plain Zephyr,
+- the router service owns the UART.
+
+can-car replaces the Arduino sketch loader on the MCU, so arduino-router has nothing to talk to
+and is disabled. The loader can be restored on the board with
+`arduino-cli burn-bootloader -b arduino:zephyr:unoq -P jlink`.
+
+Taking over the UART (once, by the user):
+
+```bash
+sudo systemctl disable --now arduino-router.service arduino-router-serial.service arduino-router-serial.path
+sudo systemctl mask arduino-router.service
+```
+
+`arduino-app-cli` (App Lab) keeps running but cannot reach the MCU. `canlinkd` then owns
+`/dev/ttyHS1`, and at start it drives gpiochip1 line 37 low (boot from flash) the way the router
+unit does.
+
+### 5.2 Bandwidth
+
+- Worst case on HS-CAN: 100 % load with 8-byte frames and 11-bit IDs, about 4,000–4,500 frames/s.
+- Each frame takes about 20 bytes on the link (section 5.3), so about 90 KB/s, or about 0.9 Mbaud with
+  10 bits per byte.
+- An active MS-CAN at the same time adds about 25 %.
+- Real load in the car is usually 30–60 %.
+
+**Assumption: 2 Mbaud to start, 3–4 Mbaud if the SoC UART supports it (verify).** The SoC side is a
+Qualcomm GENI UART; whether its RTS/CTS pins are muxed in the stock devicetree is not visible from
+sysfs (only a `default` pinctrl state), so flow control is checked in the phase 1 link test. That covers full
+capture of both buses with margin. 115200 baud (the Arduino default) would not cover it.
+
+Requirements:
+
+- DMA on both sides, and RTS/CTS hardware flow control.
+- A 256 KB RX ring buffer on the MCU (the STM32U585 has 786 KB of RAM). It holds several seconds of
+  full traffic, so Linux scheduling hiccups lose nothing.
+- Frames sent in batches (flushed every 1 ms or when a batch fills), not one at a time.
+- Drop counters reported to Linux, so an incomplete capture is always visible.
+
+### 5.3 Protocol ("canlink")
+
+Each packet is COBS-encoded and ends with a 0x00 delimiter:
+
+```
+packet  = type:u8  payload  crc16:u16        (CRC-16/CCITT-FALSE over type+payload)
+integers little-endian; channel = 0 (HS) / 1 (MS)
+```
+
+MCU → host:
+
+| Type        | Payload                                                                        |
+|-------------|--------------------------------------------------------------------------------|
+| `HELLO`     | protocol version, firmware version, channel count, capabilities               |
+| `RX_BATCH`  | n × { ts_us:u32, id:u32 (bit 31 extended, bit 30 RTR), ch:u8, flags:u8, len:u8, data[len] } |
+| `TX_DONE`   | seq:u16, ts_us:u32, result:u8 (ok / aborted / bus-off / timeout)               |
+| `STATUS`    | ch, state (active / warning / passive / bus-off / stopped), tec, rec, rx_overrun, link_drops, bus_errors; sent on every change and once per second |
+| `ACK`/`NAK` | seq of the command, error code                                                 |
+
+Host → MCU:
+
+| Type        | Payload                                                                       |
+|-------------|-------------------------------------------------------------------------------|
+| `TX`        | seq:u16, ch, id, flags, len, data                                              |
+| `CONFIG`    | ch, bit rate, sample point, mode (listen-only / normal / loopback)             |
+| `FILTERS`   | ch, list of id/mask pairs (empty = accept all)                                 |
+| `START`/`STOP` | ch                                                                         |
+| `BUS_SELECT`| hs / ms (phase 2: relay and bit rate)                                          |
+| `HEARTBEAT` | sent every 500 ms                                                              |
+
+Rules:
+
+- **The MCU starts in listen-only mode and stops.** It never acknowledges or transmits on the car's
+  bus until the host explicitly asks for normal mode.
+- **Host watchdog:** after 2 s without `HEARTBEAT`, the MCU aborts pending TX and returns to
+  listen-only mode. A crashed agent cannot leave the bus in a strange state.
+- **Timestamps:** a 32-bit µs counter wraps every 71 minutes, and `canlinkd` extends it to 64 bits.
+- **CAN FD:** the KF uses classic CAN; the `flags` byte reserves FDF/BRS/ESI bits for later.
+
+### 5.4 SPI option
+
+If the UART turns out to be too slow or unreliable on the SoC side, the same packets go over
+**SPI3**, with Linux as the master (`/dev/spidev0.0`, already bound to the MCU node; needs a udev rule
+for non-root access) and the MCU as a DMA slave. A GPIO "data ready" line is
+needed; per the datasheet, a JMISC 1.8 V MPU GPIO or a JCTL pin with level-compatible wiring. Only
+the transport changes; `canlinkd`'s upper layers and everything above them stay the same. This is
+not planned unless phase 1 measurements require it.
+
+## 6. SocketCAN on Linux
+
+### 6.1 How `can0` is created
+
+**Phase 1: `vcan` + `canlinkd` (user space).** `canlinkd` creates `vcan` interfaces named `can0`
+(HS) and `can1` (MS). It forwards frames between them and the UART:
+
+- **RX:** received frames are written into `can0`/`can1` with their MCU timestamps.
+- **TX:** frames that applications send on `can0` are read by `canlinkd` through a raw socket. Its
+  own writes are not echoed back to it, so there is no loop.
+- **Status:** bit rate, mode and bus state go through a control socket (`/run/canlinkd.sock`) and a
+  CLI `canlink`:
+  - `canlink status`, `canlink bitrate can0 500000`, `canlink mode can0 listen|normal`, `canlink select ms`
+  - `canlink stats`: drops, overruns, TEC/REC
+
+  Real CAN state does not pass through `vcan`, because `ip -details link` always reports the same
+  state there.
+- **MTU:** on kernel 7.2 a new `vcan` interface defaults to the CAN XL MTU (2060). `canlinkd` sets
+  `mtu 16` (classic CAN), so applications cannot send CAN FD/XL frames the hardware path does not carry.
+- **One controller, two buses (phase 2):** the interface of the bus that is not selected is set
+  administratively down. Sending on it fails with `ENETDOWN` instead of going silently to the wrong
+  bus.
+
+Why not SLCAN?
+
+- `slcand` would give a real CAN netdev with no Linux code, and slcan reports bus state from kernel
+  6.1 on.
+- But the protocol is ASCII (about twice the bytes), and it cannot carry the batching, drop
+  counters, watchdog or bus select.
+- Kernel 7.2.11 builds `slcan`, so it could serve as a quick first test, but `vcan` is still needed
+  for the chosen design.
+
+**Later option: a kernel driver.** A small serdev-based CAN netdev driver for the same protocol would
+make `ip link set can0 type can bitrate …` and the kernel's CAN error states work natively. Out-of-tree
+modules are needed anyway, which makes this cheaper than it first looked, but `vcan` (unmodified
+mainline code) plus a user-space daemon is still less kernel code to maintain. Revisit if `vcan`
+proves limiting.
+
+### 6.2 Kernel modules
+
+Present in the stock kernel: `can`, `can-raw`, `can-bcm`, `can-gw`, `can-dev`.
+
+Missing and built out of tree: **`vcan`** (required) and **`can-isotp`** (preferred).
+
+- Sources: `drivers/net/can/vcan.c` and `net/can/isotp.c`, unchanged, from the stable tag v7.2.11.
+- DKMS package in [`unoq/dkms/`](../unoq/dkms/README.md), so a kernel update rebuilds them (once the
+  new kernel's headers are installed). Alternatively, hold the kernel package with `apt-mark hold`.
+- Test-built on the board against `linux-headers-7.2.11-arduino1+`.
+- No module signing is enforced, so `modprobe` works once the modules are installed.
+
+Packages the user installs on the board:
+
+```bash
+sudo apt install can-utils dkms build-essential linux-headers-$(uname -r)
+```
+
+Without `can-isotp`, the pure-Python `can-isotp` library over a raw socket does the same job.
+ISO-TP timing is not critical for a tester: the ECU waits up to about 1 s for flow control. Python
+3.13 on the board already has the `socket.CAN_ISOTP` constants; only the kernel module is missing.
+
+If Arduino later ships a kernel with these options enabled, the DKMS package is dropped.
+
+### 6.3 Remote access from a PC
+
+- `socketcand` on the UNO Q exposes `can0` over the network to SavvyCAN or to python-can's
+  `socketcand` interface.
+- Wireshark (with its ISO-TP/UDS dissectors) captures through SSH:
+  `ssh unoq "tcpdump -U -i can0 -w -" | wireshark -k -i -`
+
+## 7. MCU firmware ("canlink", Zephyr)
+
+- Board `arduino_uno_q`, already in the Zephyr tree pinned by `west.yml`, so the existing manifest
+  is reused.
+- Devicetree overlay:
+  - enable `fdcan1` on PA12/PA11,
+  - LPUART1 at 2 Mbaud with `hw-flow-control`,
+  - relay GPIO (phase 2).
+- Zephyr CAN API, as CANnectivity uses it:
+  - `can_add_rx_filter`,
+  - `can_set_state_change_callback`,
+  - `can_get_state` for TEC/REC,
+  - `can_set_mode` (`CAN_MODE_LISTENONLY`, `CAN_MODE_LOOPBACK`),
+  - hardware timestamps (`CONFIG_CAN_RX_TIMESTAMP`).
+- UART async API with DMA.
+- Logging over **SEGGER RTT**, as in the existing debug build. The UNO Q needs no extra wiring for
+  this, because Linux owns SWD and OpenOCD's RTT server reads the log (section 8).
+- Status LED: one of the board's RGB LEDs, with the same fault patterns as on the NUCLEO.
+
+## 8. Development workflow over SSH
+
+The developer, or Claude Code, works on the PC and controls the board over SSH (host alias
+`unoq`, key authentication only).
+
+| Task              | How                                                                     |
+|-------------------|-------------------------------------------------------------------------|
+| Build firmware    | On the PC: `west build -b arduino_uno_q can-car/unoq/firmware`          |
+| Flash             | `scp build/zephyr/zephyr.elf unoq:/tmp/` and OpenOCD on the board (command below), wrapped in `scripts/unoq-flash.sh`. No sudo needed (`gpiod` group) |
+| Debug             | `ssh -L 13333:localhost:3333 unoq arduino-debug` (GDB server on the board), then on the PC `arm-zephyr-eabi-gdb build/zephyr/zephyr.elf -ex "target extended-remote :13333"`. `west debug -r openocd` would start a local OpenOCD, so it is not used. Stop the board's OpenOCD afterwards (Ctrl+C on the ssh session), because it holds the SWD GPIO lines |
+| MCU logs          | [`scripts/unoq-rtt.sh`](../scripts/unoq-rtt.sh): OpenOCD RTT server on the board, read with `nc` in the same SSH session; Ctrl+C stops both (the counterpart of `rtt.sh`). Firmware needs `CONFIG_USE_SEGGER_RTT=y` with the RTT console or the RTT log backend |
+| Linux logs        | `ssh unoq journalctl -fu canlinkd`                                       |
+| CAN tools         | `ssh unoq candump -ta can0`, `canlink status`, `cansniffer can0`          |
+| Python code       | rsync to the board, run in a venv there; the same code runs on the PC against the NUCLEO |
+
+[`scripts/unoq-flash.sh`](../scripts/unoq-flash.sh) copies the ELF to the board, drives BOOT0 low and
+runs OpenOCD there, based on Arduino's `flash_bootloader.cfg` (it overwrites the Arduino loader at
+0x08000000):
+
+```bash
+/opt/openocd/bin/openocd -s /opt/openocd -f openocd_gpiod.cfg \
+  -c "reset_config srst_only srst_nogate srst_push_pull connect_assert_srst" \
+  -c "init; reset halt; flash write_image erase /tmp/zephyr.elf; verify_image /tmp/zephyr.elf; reset run; shutdown"
+```
+
+SWD is bit-banged through GPIOs; flashing and verifying the 20 KB blinky took about 5 s.
+
+Board discovery was done on 2026-12-20/21; the results are in section 4a.
+
+Next, a link test: firmware that sends a synthetic stream of 5,000 frames/s, with a counter on the
+Linux side checking for gaps at 2, 3 and 4 Mbaud.
+
+## 9. Higher-level software
+
+### 9.1 Ready-made building blocks
+
+| Need                          | Tool                                                                 |
+|-------------------------------|----------------------------------------------------------------------|
+| Frame access                  | **python-can** (`interface="socketcan"`), can-utils                  |
+| ISO-TP                        | kernel `can-isotp` through the **can-isotp** package (`isotp.socket`), or its pure-Python stack |
+| UDS (ISO 14229)               | **udsoncan**: services 0x10, 0x19, 0x14, 0x22, 0x3E and more        |
+| ECU discovery                 | **caringcaribou** (`uds discovery`), **Scapy** automotive layer (`isotp_scan`, `UDS_Scanner`, `OBD_Scanner`) |
+| OBD2 PID decoding             | python-OBD's decoder tables can be reused; its transport is ELM327-only, so it cannot talk to SocketCAN directly |
+| Broadcast signal decoding     | **cantools** with a DBC; comma.ai **opendbc** has a Mazda 2017+ DBC (`mazda_2017.dbc`); check its signals against your own captures |
+| Generic DTC text              | SAE J2012 code tables (P0xxx, U0xxx etc.). Mazda-specific codes are not publicly documented |
+| Analysis and capture          | Wireshark, SavvyCAN (through socketcand)                              |
+
+Nothing open-source does Mazda dealer-level diagnostics over SocketCAN. FORScan supports Mazda
+well, but it is a closed Windows/Android tool for ELM327/J2534 adapters and cannot be used here. Mazda
+module addresses for the KF are **not taken from guesswork**: the discovery scan finds the request and
+response ID pairs on both buses, and the result is stored as a vehicle profile (`profiles/cx5-kf-2017.yaml`).
+
+### 9.2 Examples of what the scripts look like
+
+OBD2 engine speed (mode 01, PID 0x0C) over kernel ISO-TP:
+
+```python
+import isotp
+
+s = isotp.socket(timeout=1)
+s.set_opts(txpad=0x00)
+s.bind("can0", isotp.Address(txid=0x7DF, rxid=0x7E8))  # functional request, PCM response
+s.send(bytes([0x01, 0x0C]))
+r = s.recv()                                            # 41 0C A B
+print("rpm", ((r[2] << 8) | r[3]) / 4)
+```
+
+Reading DTCs from one module with udsoncan:
+
+```python
+import isotp
+from udsoncan.client import Client
+from udsoncan.connections import IsoTPSocketConnection
+
+conn = IsoTPSocketConnection("can0", isotp.Address(txid=0x7E0, rxid=0x7E8))
+with Client(conn, request_timeout=2) as client:
+    client.change_session(3)                                   # extended session, if required
+    resp = client.get_dtc_by_status_mask(0xFF)
+    for dtc in resp.service_data.dtcs:
+        print(f"{dtc.id_iso} status=0x{dtc.status.get_byte_as_int():02X}")
+```
+
+Finding diagnostic IDs on a bus:
+
+```bash
+caringcaribou -i can0 uds discovery -min 0x700 -max 0x7FF
+```
+
+Sniffing with decoded signals:
+
+```python
+import can, cantools
+
+db = cantools.database.load_file("dbc/mazda_2017.dbc")
+with can.Bus(interface="socketcan", channel="can0") as bus:
+    for msg in bus:
+        try:
+            print(f"{msg.timestamp:.6f}", db.decode_message(msg.arbitration_id, msg.data))
+        except KeyError:
+            pass                                               # ID not in the DBC
+```
+
+All of these run unchanged against the NUCLEO adapter on a laptop.
+
+### 9.3 cx5diag: the project's own layer
+
+A Python package shared by every front end:
+
+- `bus.py`: opens `can0`/`can1`. It selects the bus through `canlink select` on the UNO Q and is a
+  no-op on the NUCLEO.
+- `obd2.py`: modes 01/02/03/04/07/09/0A, readiness, VIN, PID decoding.
+- `uds.py`: udsoncan wrappers, TesterPresent keep-alive, NRC handling (0x78 response pending).
+- `discovery.py`: ECU scan on both buses, writes the vehicle profile.
+- `dtc.py`: generic code descriptions, status byte decoding, freeze frames.
+- `capture.py`: logging to `candump -L` / BLF files with drop counters from `canlink stats`.
+- `safety.py`: the service allow-list (section 10).
+
+## 10. AI agent
+
+The agent never sees raw frames. It calls **high-level tools** from `cx5diag`, and those return
+decoded JSON:
+
+| Tool                         | Purpose                                                       |
+|------------------------------|---------------------------------------------------------------|
+| `vehicle_info()`             | VIN, calibration IDs (mode 09)                                |
+| `scan_modules(bus)`          | discovery result / vehicle profile                            |
+| `read_dtcs(module)`          | DTC list with status bits and descriptions                    |
+| `read_freeze_frame(module, dtc)` | snapshot data                                             |
+| `read_live(pids, seconds)`   | sampled OBD2 PIDs with units                                  |
+| `read_did(module, did)`      | UDS 0x22, DIDs from an allow-list                             |
+| `capture(bus, seconds, filter)` | short capture, returns a summary (IDs, rates, decoded signals) |
+| `bus_health()`               | bus state, error counters, drops                              |
+| `clear_dtcs(module)`         | **needs confirmation from the user in the UI** before it runs |
+
+Safety is enforced in code (`safety.py`), not in the prompt:
+
+- Allowed services: 0x10 (default and extended session only), 0x19, 0x22, 0x3E, and OBD2 modes 01–0A.
+  0x14 is allowed only after user confirmation.
+- Blocked: 0x11 (reset), 0x27 (security access), 0x28 (communication control), 0x2E (write),
+  0x2F (I/O control), 0x31 (routines), 0x34–0x37 (download/upload), 0x85.
+- One active diagnostic session at a time; TesterPresent stops when the tool returns.
+
+Where the tools are exposed:
+
+- As an **MCP server** on the UNO Q, so Claude Code over SSH uses exactly the same tools during
+  development.
+- In a standalone agent loop on the board, with the Anthropic Python SDK and tool use, a Claude Sonnet
+  class model by default.
+
+Scans and captures work offline; the agent only adds interpretation when Wi-Fi is available. Every
+session (requests, responses, the agent's conclusions) is logged.
+
+## 11. Open items
+
+- Maximum baud rate of the GENI UART on `/dev/ttyHS1`, and whether RTS/CTS work (phase 1 link test).
+- What gpiochip1 line 70 signals to the MCU (driven high by the router once ready; probably unused by can-car).
+- MS-CAN pins and bit rate on this car (measure).
+- Power bank runtime with Wi-Fi active, and clean shutdown when the battery runs low.
+- Relay type for phase 2, and whether to use two transceivers with standby pins instead.
+
+## 12. Phases
+
+| Phase | Content                                                                              | Done when |
+|-------|--------------------------------------------------------------------------------------|-----------|
+| 0     | **Done** 2026-12-21: board discovery, flash, GDB and RTT from the PC over SSH, `vcan`/`can-isotp` via DKMS | flash, GDB and RTT work from scripts; `modprobe vcan` works |
+| 1     | `canlink` firmware (HS-CAN), `canlinkd` + `vcan`, link throughput test                | `candump can0` in the car; 0 drops at full load in loopback |
+| 2     | `cx5diag`: OBD2, discovery scan, DTC reading; MS-CAN relay                            | vehicle profile for the KF with modules on both buses |
+| 3     | Agent: tools, safety gate, MCP server, standalone loop, web UI                        | agent produces a diagnosis report from a real scan |
+| 4     | Options: SPI transport, kernel driver, MCP2515 for simultaneous capture, power from the car | as needed |
+
+## 13. Proposed repository layout
+
+```
+unoq/firmware/      Zephyr application "canlink" (board arduino_uno_q)
+unoq/canlinkd/      Linux daemon + canlink CLI
+unoq/systemd/       service units
+unoq/dkms/          out-of-tree vcan + can-isotp (DKMS)
+cx5diag/            Python package (shared with the NUCLEO setup)
+agent/              tool definitions, MCP server, agent loop
+profiles/           vehicle profiles produced by discovery
+dbc/                DBC files (opendbc Mazda, own additions)
+scripts/unoq-*.sh   flash, debug, RTT, deploy over SSH
+```
