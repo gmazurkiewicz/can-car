@@ -8,8 +8,11 @@
 // Units: mm. Interior coordinates: origin at the inner bottom-left corner of the base,
 // z = 0 on top of the floor. X runs along the long side (USB cable left, OBD2 cable right).
 //
-// NUCLEO data comes from ST's MB1136 rev C PCB (MB1136.PcbDoc). Module sizes are ESTIMATES:
-// measure your modules and fix the *_size, *_holes and *_height values below.
+// NUCLEO data comes from ST's MB1136 rev C PCB (MB1136.PcbDoc); module and cable sizes were
+// measured.
+//
+// The base is a low tray that holds the boards and the cables; the lid is a cap with full
+// walls that covers everything and snaps onto a lip on top of the base walls.
 
 part = "assembly"; // [assembly, base, lid]
 
@@ -32,18 +35,17 @@ nucleo_ld2   = [22.74, 38.06];
 // B2 reset button
 nucleo_reset = [43.25, 53.30];
 // Morpho pins stick out under the board; the standoffs must clear them.
-nucleo_standoff_h = 10;   // morpho pins measured 8 mm under the board, 2 mm to spare
-// Room above the PCB for headers + DuPont housings + bent wires.
-top_clearance = 24;
+nucleo_standoff_h = 10;   // posts under the board, 2 mm more than the pins
+nucleo_pin_below  = 8;    // morpho pins measured 8 mm under the board
+// Inside height from the bottom ends of the morpho pins to the ceiling (the lid plate).
+height_above_pins = 45;
 
 /* [SN65HVD230 "VP230" module (HS-CAN)] */
-// Measured 27 x 10 mm, no holes. Screw terminal on the right (OBD2 side); the goldpins stick
-// out 7 mm from the left edge, towards the NUCLEO, so the frame is open on that side.
+// Measured 27 x 10 mm, no holes. Goldpins point up at the left end, screw terminal at the
+// right end (OBD2 side). Closed frame like the MCP2515 module.
 vp_size     = [27, 10];
 vp_pcb_t    = 1.6;
 vp_holes    = [];
-vp_pin_out  = 7;        // goldpin length beyond the PCB edge
-vp_pin_room = 7 + 15;   // free space left of the module for the pins + DuPont housings
 vp_ledge    = 1;        // support ledge under the PCB edge (the jumper and solder joints in the middle stay free)
 
 /* [MCP2515 + TJA1050 CEPARK module (MS-CAN)] */
@@ -69,21 +71,22 @@ tie_w        = 4.0;   // cable tie width (strain relief)
 tie_t        = 1.6;   // cable tie thickness
 
 /* [Layout] */
-gap_left   = 9;    // between left wall and NUCLEO (USB cable, left morpho wires)
-gap_mid    = 16;   // between NUCLEO and modules (wires from the right headers)
-gap_right  = 15;   // between modules and right wall (CAN terminals, OBD2 cable)
+gap_left   = 9;    // between left wall and NUCLEO (USB cable)
+gap_mid    = 6;    // between NUCLEO and modules
+gap_right  = 14;   // between modules and right wall (OBD2 cable and its cable tie)
 gap_y      = 5;    // above/below the boards
 module_gap = 6;    // between the two modules
 
-/* [Lid: snap fit, no screws] */
-lid_lip_h     = 8;     // skirt under the lid that goes into the base
-lid_lip_t     = 1.2;   // skirt thickness (thin enough for the tongues to flex)
-lid_fit       = 0.2;   // gap between skirt and base wall (smaller = tighter press fit)
-snap_w        = 16;    // width of each snap tongue
+/* [Base/lid split, snap fit] */
+base_wall_h   = 12;    // base wall height above the floor (covers the cable holes)
+lip_h         = 8;     // lip on top of the base walls, inside the lid walls
+lip_t         = 1.2;   // lip thickness (inner part of the wall; the lid wall covers the rest)
+lid_fit       = 0.2;   // gap between lip and lid wall
+snap_w        = 16;    // width of each snap tongue (cut out of the lip)
 snap_n        = 2;     // tongues per long side
-snap_d        = 0.6;   // ridge height on the tongue (overlap with the wall = snap_d - lid_fit)
+snap_d        = 0.8;   // ridge height on the tongue; it clicks into a window in the lid wall
 snap_slot     = 1.0;   // slots that free the tongue so it can flex
-pry_notch_w   = 12;    // finger/screwdriver notch in the short walls to open the lid
+pry_notch_w   = 12;    // notch at the bottom edge of the lid's short walls, to open it
 
 /* [Options] */
 nucleo_pin_d    = 2.7;   // locating pins in the 3.2 mm NUCLEO holes
@@ -102,24 +105,24 @@ label         = "can-car";
 mod_frame = function(s) [s.x + 2*clr + 2*frame_t, s.y + 2*clr + 2*frame_t];
 mcp_f = mod_frame(mcp_size);
 vp_f  = mod_frame(vp_size);
-mods_w = max(mcp_f.x, vp_f.x + vp_pin_room);
+mods_w = max(mcp_f.x, vp_f.x);
 mods_d = mcp_f.y + module_gap + vp_f.y;
 
 in_x = gap_left + nucleo_size.x + gap_mid + mods_w + gap_right;
 in_y = max(nucleo_size.y, mods_d) + 2*gap_y;
-in_z = nucleo_standoff_h + nucleo_pcb_t + top_clearance;
+in_z = nucleo_standoff_h - nucleo_pin_below + height_above_pins;   // floor to ceiling
 
 nucleo_pos = [gap_left, (in_y - nucleo_size.y)/2];
 mods_x     = gap_left + nucleo_size.x + gap_mid;
 mcp_pos    = [mods_x, (in_y - mods_d)/2];                       // frame corner
-vp_pos     = [mods_x + mods_w - vp_f.x, mcp_pos.y + mcp_f.y + module_gap];   // right-aligned
+vp_pos     = [mods_x, mcp_pos.y + mcp_f.y + module_gap];
 
 out_x = in_x + 2*wall;
 out_y = in_y + 2*wall;
 
-// snap tongues on the long (y) walls: x centres, ridge z centre
+// snap tongues on the long (y) sides of the lip: x centres, ridge z centre
 snap_x = [for (i = [1 : snap_n]) in_x * i / (snap_n + 1)];
-snap_z = in_z - lid_lip_h + 2;
+snap_z = base_wall_h + lip_h - 2.5;
 
 // cable entries: [y, diameter, wall side (-1 left, +1 right)]
 tie_bridge_h = 3;
@@ -128,11 +131,25 @@ obd_y = in_y / 2;
 cable_z = function(d) tie_bridge_h + d/2;
 
 echo(str("Interior ", in_x, " x ", in_y, " x ", in_z, " mm; outside ",
-         out_x, " x ", out_y, " x ", in_z + floor_t + lid_t, " mm"));
+         out_x, " x ", out_y, " x ", in_z + floor_t + lid_t, " mm; base ",
+         base_wall_h + lip_h + floor_t, " mm tall, lid ", in_z - base_wall_h + lid_t, " mm tall"));
 
 // ---------------------------------------------------------------- helpers
 module rrect(s, r, h) {
     linear_extrude(h) offset(r) offset(-r) square(s);
+}
+
+// Ring between the interior outline grown by a and by b (a < b), height h.
+module ring(a, b, h) {
+    linear_extrude(h) difference() {
+        offset(b) interior_2d();
+        offset(a) interior_2d();
+    }
+}
+
+// Interior outline: in_x x in_y with 1 mm corner radius (same as the interior cut).
+module interior_2d() {
+    offset(1) offset(-1) square([in_x, in_y]);
 }
 
 // Post with a locating pin (chamfered tip) that goes through a PCB hole.
@@ -207,6 +224,7 @@ module module_holder(s, pcb_t, holes = [], open_left = false, ledge = 0) {
 }
 
 // Triangular ridge along X, pointing towards -y (apex depth d, base height 2*d+1).
+// The ridge sticks out of a face at y = 0 towards -y.
 module ridge(len, d) {
     rotate([90, 0, 90]) linear_extrude(len, center = true)
         polygon([[0, -d - 0.5], [-d, 0], [0, d + 0.5]]);
@@ -223,22 +241,26 @@ module tie_bridge(len = 10) {
 // ---------------------------------------------------------------- base
 module base() {
     difference() {
-        translate([-wall, -wall, -floor_t]) rrect([out_x, out_y], 3, floor_t + in_z);
+        union() {
+            translate([-wall, -wall, -floor_t]) rrect([out_x, out_y], 3, floor_t + base_wall_h);
+            // lip on the inner part of the wall, with snap tongues on the long sides
+            translate([0, 0, base_wall_h - 0.01]) ring(0, lip_t, lip_h + 0.01);
+            for (x = snap_x) {
+                translate([x, -lip_t, snap_z]) ridge(snap_w, snap_d);
+                translate([x, in_y + lip_t, snap_z]) mirror([0, 1, 0]) ridge(snap_w, snap_d);
+            }
+        }
         // interior
         translate([0, 0, 0]) rrect([in_x, in_y], 1, in_z + 1);
+        // slots on both sides of each tongue
+        for (x = snap_x, sx = [-1, 1], y = [-lip_t - 1, in_y - 1])
+            translate([x + sx * (snap_w/2 + snap_slot/2) - snap_slot/2, y, base_wall_h])
+                cube([snap_slot, lip_t + 2, lip_h + 1]);
         // cable holes
         translate([-wall - 1, usb_y, cable_z(usb_cable_d)]) rotate([0, 90, 0])
             cylinder(h = wall + 2, d = usb_cable_d + 2*clr);
         translate([in_x - 1, obd_y, cable_z(obd_cable_d)]) rotate([0, 90, 0])
             cylinder(h = wall + 2, d = obd_cable_d + 2*clr);
-        // grooves for the lid snap ridges (slightly larger than the ridges)
-        for (x = snap_x) {
-            translate([x, 0.01, snap_z]) ridge(snap_w + 1, snap_d + lid_fit);
-            translate([x, in_y - 0.01, snap_z]) mirror([0, 1, 0]) ridge(snap_w + 1, snap_d + lid_fit);
-        }
-        // pry notches in the top of the short walls
-        for (x = [-wall - 1, in_x - 1])
-            translate([x, in_y/2 - pry_notch_w/2, in_z - 1.5]) cube([wall + 2, pry_notch_w, 2]);
     }
     // NUCLEO: posts with locating pins + snap clips on the left and right edges
     for (h = nucleo_holes)
@@ -252,38 +274,35 @@ module base() {
     }
     // module holders
     translate(mcp_pos) module_holder(mcp_size, mcp_pcb_t, mcp_holes);
-    translate(vp_pos)  module_holder(vp_size, vp_pcb_t, vp_holes, open_left = true, ledge = vp_ledge);
-    // cable-tie bridges for strain relief
-    translate([6, usb_y, 0]) tie_bridge();
-    translate([in_x - 7.5, obd_y, 0]) tie_bridge();
+    translate(vp_pos)  module_holder(vp_size, vp_pcb_t, vp_holes, ledge = vp_ledge);
+    // cable-tie bridges for strain relief (the USB one stays clear of the morpho pins)
+    translate([5, usb_y, 0]) tie_bridge(8);
+    translate([in_x - 7, obd_y, 0]) tie_bridge();
 }
 
 // ---------------------------------------------------------------- lid
-// Modelled in place (z = in_z is the lid underside); "lid" part flips it for printing.
+// A cap: plate + full walls down to the top of the base walls. Its walls are thinner at the
+// bottom (lip_h) where they go over the base lip, and have windows for the snap ridges.
+// Modelled in place; "lid" part flips it for printing (plate on the bed).
 module lid() {
     led_top = nucleo_standoff_h + nucleo_pcb_t + 0.8;
+    win_h = 2 * (snap_d + 0.5) + 0.6;
     difference() {
         union() {
-            translate([-wall, -wall, in_z]) rrect([out_x, out_y], 3, lid_t);
-            // skirt that goes into the base, with snap tongues on the long sides
-            difference() {
-                translate([lid_fit, lid_fit, in_z - lid_lip_h])
-                    rrect([in_x - 2*lid_fit, in_y - 2*lid_fit], 1, lid_lip_h + 0.01);
-                translate([lid_fit + lid_lip_t, lid_fit + lid_lip_t, in_z - lid_lip_h - 1])
-                    rrect([in_x - 2*(lid_fit + lid_lip_t), in_y - 2*(lid_fit + lid_lip_t)], 1, lid_lip_h + 1);
-                // slots on both sides of each tongue
-                for (x = snap_x, sx = [-1, 1], y = [-1, in_y - 3])
-                    translate([x + sx * (snap_w/2 + snap_slot/2) - snap_slot/2, y, in_z - lid_lip_h - 1])
-                        cube([snap_slot, 4, lid_lip_h + 1 - 1.5]);
-            }
-            for (x = snap_x) {
-                translate([x, lid_fit, snap_z]) ridge(snap_w, snap_d);
-                translate([x, in_y - lid_fit, snap_z]) mirror([0, 1, 0]) ridge(snap_w, snap_d);
-            }
+            translate([-wall, -wall, base_wall_h]) rrect([out_x, out_y], 3, in_z - base_wall_h + lid_t);
             if (light_pipe)
                 translate([nucleo_pos.x + nucleo_ld2.x, nucleo_pos.y + nucleo_ld2.y, led_top + 1.5])
                     cylinder(h = in_z - led_top - 1.5, d = light_pipe_d + 2.4);
         }
+        // interior, and the wider bottom part that goes over the base lip
+        translate([0, 0, base_wall_h - 1]) rrect([in_x, in_y], 1, in_z - base_wall_h + 1);
+        translate([0, 0, base_wall_h - 1]) ring(-0.01, lip_t + lid_fit, lip_h + lid_fit + 1);
+        // windows for the snap ridges
+        for (x = snap_x, y = [-wall - 1, in_y - 1])
+            translate([x - (snap_w + 1)/2, y, snap_z - win_h/2]) cube([snap_w + 1, wall + 2, win_h]);
+        // pry notches at the bottom edge of the short walls
+        for (x = [-wall - 1, in_x - 1])
+            translate([x, in_y/2 - pry_notch_w/2, base_wall_h - 1]) cube([wall + 2, pry_notch_w, 2.5]);
         if (light_pipe)
             translate([nucleo_pos.x + nucleo_ld2.x, nucleo_pos.y + nucleo_ld2.y, 0])
                 cylinder(h = 100, d = light_pipe_d);
@@ -305,9 +324,11 @@ module ghosts() {
     color("royalblue", 0.6) {
         translate([nucleo_pos.x, nucleo_pos.y, nucleo_standoff_h]) {
             cube([nucleo_size.x, nucleo_size.y, nucleo_pcb_t]);
-            // morpho headers + DuPont housings (rough)
-            for (x = [3.25 - 1.27, 64.21 - 1.27])
+            // morpho headers + DuPont housings (rough), and the pins under the board
+            for (x = [3.25 - 1.27, 64.21 - 1.27]) {
                 translate([x, 5.04 - 1.27, nucleo_pcb_t]) cube([5.08, 46, 2.5 + 14]);
+                translate([x + 1, 5.04 - 1.27, -nucleo_pin_below]) cube([3, 46, nucleo_pin_below]);
+            }
             translate([nucleo_ld2.x - 0.8, nucleo_ld2.y - 0.4, nucleo_pcb_t]) color("lime") cube([1.6, 0.8, 0.8]);
         }
     }
@@ -315,8 +336,7 @@ module ghosts() {
         translate([mcp_pos.x + frame_t + clr, mcp_pos.y + frame_t + clr, module_raise]) cube([mcp_size.x, mcp_size.y, mcp_pcb_t]);
         translate([vp_pos.x + frame_t + clr, vp_pos.y + frame_t + clr, module_raise]) {
             cube([vp_size.x, vp_size.y, vp_pcb_t]);
-            color("gold") translate([-vp_pin_out, vp_size.y/2 - 5, vp_pcb_t/2]) cube([vp_pin_out, 10, 0.64]);
-            color("black", 0.5) translate([-vp_pin_out - 14, vp_size.y/2 - 5.2, -1]) cube([14, 10.4, 2.6]);
+            color("black", 0.5) translate([1, vp_size.y/2 - 5.2, vp_pcb_t]) cube([2.6, 10.4, 2.5 + 14]);
         }
     }
 }
@@ -326,5 +346,5 @@ else if (part == "lid") translate([0, 0, in_z + lid_t]) rotate([180, 0, 0]) lid(
 else {
     color("gainsboro") base();
     ghosts();
-    color("dimgray", 0.35) translate([0, 0, 25]) lid();
+    color("dimgray", 0.35) translate([0, 0, 30]) lid();
 }
