@@ -1,0 +1,23 @@
+/*
+ * MS-CAN module with the split-supply modification (docs/wiring.md, "Option: split supply"):
+ * MCP2515 on 3.3 V, TJA1050 on 5 V with a divider on RXD.
+ *
+ * All SPI lines are 3.3 V on both sides, so SCK, MOSI and CS are push-pull and need no
+ * external pull-ups. Do not use with an unmodified 5 V module: it needs VIH >= 3.5 V.
+ */
+&spi1_sck_pb3 {
+	/delete-property/ drive-open-drain;
+};
+
+&spi1_mosi_pb5 {
+	/delete-property/ drive-open-drain;
+};
+
+&spi1 {
+	cs-gpios = <&gpiob 6 GPIO_ACTIVE_LOW>;
+};
+
+&mcp2515 {
+	/* MCP2515 maximum is 10 MHz; the SPI prescaler picks the nearest lower rate. */
+	spi-max-frequency = <8000000>;
+};

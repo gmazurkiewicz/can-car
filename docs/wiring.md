@@ -57,10 +57,50 @@ From the datasheets:
   directly.
 - **Do not use PB12–PB15** (the "SPI2" pins on the morpho header): on the F303RE they are TTa,
   3.3 V only, and a 5 V module would damage them.
-- Splitting the module supply (MCP2515 at 3.3 V, TJA1050 at 5 V) is not a good fix: the TJA1050
-  RXD output swings to 5 V, above the MCP2515 absolute maximum of VDD + 1 V.
+- Splitting the module supply (MCP2515 at 3.3 V, TJA1050 at 5 V) does not work on its own: the
+  TJA1050 RXD output swings to 5 V, above the MCP2515 absolute maximum of VDD + 1 V. It works with
+  a divider on RXD, see "Option: split supply" below.
 
 SPI runs at 1 MHz because of the RC rise time of the pull-ups. That is ample for a 125 kbit/s bus.
+
+### Option: split supply (MCP2515 at 3.3 V, TJA1050 at 5 V)
+
+A board modification that puts the MCP2515 on 3.3 V, so SPI connects directly to the STM32 with
+no pull-ups. Only the TJA1050 stays on 5 V. It needs no trace cuts: two TJA1050 pins are lifted
+off their pads instead.
+
+TJA1050 pinout (SO-8): 1 TXD, 2 GND, 3 VCC, 4 RXD, 5 Vref, 6 CANL, 7 CANH, 8 S.
+
+1. **Pin 3 (VCC):** lift it off its pad and wire it to **+5V (CN7-18)**. The pad stays on the
+   module's VCC rail, which now carries 3.3 V, and is left unused.
+2. Solder **100 nF** between the lifted pin 3 and pin 2 (GND). The module's own decoupling
+   capacitor now sits on the 3.3 V rail, not on the TJA1050.
+3. **Pin 4 (RXD):** lift it and solder **1.8 kΩ** between the lifted pin and its pad. The pad still
+   reaches MCP2515 RXCAN through the existing trace.
+4. Solder **3.3 kΩ** from the pin 4 pad to GND (pin 2 is two pins away). The divider brings the
+   5 V RXD level down to about 3.2 V. Keep the values in the low kΩ range: with 10k/20k the pin
+   capacitance slows the edges.
+5. Connect **J1 VCC to 3V3** instead of 5V. GND stays common through J1.
+
+Pins 3 and 4 are adjacent: check that they are not bridged. Through-hole 1/8 W resistors are easier
+to attach to a lifted pin than SMD parts.
+
+Why the other lines need nothing:
+
+- MCP2515 TXCAN (3.3 V) → TJA1050 TXD: TXD is TTL-compatible (VIH min 2.0 V). Its internal pull-up
+  to 5 V only sources a negligible current into the MCP2515 output.
+- SCK, SI, CS, SO and INT are all 3.3 V on both sides.
+
+Check before use, with the module powered and the bus idle (recessive): 5 V on TJA1050 pin 3,
+3.3 V on J1 VCC, about 3.2 V on MCP2515 pin 2 (RXCAN).
+
+**The firmware must match.** Build with `scripts/build.sh --mscan 3v3`. It adds
+`boards/mscan-3v3.overlay`, which makes SCK, SI and CS push-pull and runs SPI at 8 MHz
+(the MCP2515 allows up to 10 MHz). Leave out the three 1 kΩ pull-ups to 5V.
+
+Do not mix the two: an unmodified 5 V module with the `--mscan 3v3` firmware gets 3.3 V on
+SCK/SI/CS, below its 3.5 V VIH, and fails to initialize. The boot log of a debug build names the
+variant (for example `hsi-mscan3v3-debug`).
 
 ### Termination
 

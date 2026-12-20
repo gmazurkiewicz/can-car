@@ -24,6 +24,7 @@ app/                         firmware application (CANnectivity sources + own ma
 boards/nucleo_f303re.overlay pins and channels (devicetree)
 boards/nucleo_f303re.conf    Kconfig options
 boards/clock-*.overlay       clock variants (hsi, xtal; mco = board default)
+boards/mscan-3v3.overlay     MCP2515 module with the split-supply mod (push-pull SPI)
 boards/debug-rtt.conf        debug variant: logs over SEGGER RTT
 scripts/build.sh             build the firmware
 scripts/flash.sh             flash via the ST-LINK mass-storage drive, else openocd
@@ -74,11 +75,12 @@ can-car-ws/
 ```bash
 can-car/scripts/build.sh                    # default: --clock hsi, release
 can-car/scripts/build.sh --clock xtal       # 8 MHz crystal fitted on X3
+can-car/scripts/build.sh --mscan 3v3        # MCP2515 module with the split-supply mod
 can-car/scripts/build.sh --debug            # logs over SEGGER RTT
 can-car/scripts/flash.sh                    # flashes the last build (build/latest)
 ```
 
-Clock variants and the SWD wiring for a snapped-off ST-LINK are in [docs/wiring.md](docs/wiring.md).
+Clock variants, the MCP2515 split-supply mod (`--mscan 3v3`) and the SWD wiring for a snapped-off ST-LINK are in [docs/wiring.md](docs/wiring.md).
 
 ## Firmware logs
 
