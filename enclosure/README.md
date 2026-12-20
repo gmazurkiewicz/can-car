@@ -66,7 +66,9 @@ tube) have small fillets so that no sharp notch starts a crack.
   the bottom of a short lid wall. Too loose or too tight: change `snap_d` (ridge height) or
   `lid_fit`.
 - Cables: USB and OBD2 leave through the back wall, in the corner next to the SN65HVD230 module.
-  Strain relief: a cable tie through the tunnel in the floor bridge in front of each hole.
+  Strain relief: a cable tie through the tunnel in the floor bridge in front of each hole. The
+  bridges are as wide as the cables and sit at different distances from the wall (USB 13 mm,
+  OBD2 5.5 mm), so each tie has room on both sides (`bridge_side`, `*_bridge_y`).
 - Texts: "CAN you fix my Mazda?" on the lid top and "Yes, I CAN" under the base, engraved
   0.6 mm. Both faces lie on the print bed, so engraved text keeps them flat. For raised text set
   `text_style = "raised"`; the part then needs supports or another orientation.

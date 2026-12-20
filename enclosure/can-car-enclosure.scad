@@ -84,6 +84,11 @@ usb_cable_d  = 4.5;
 obd_cable_d  = 6.5;
 tie_w        = 4.0;   // cable tie width (strain relief)
 tie_t        = 1.6;   // cable tie thickness
+// Floor bridges for the cable ties: as wide as the cable (the tie wraps cable + bridge), spread
+// over the corner and staggered, so each tie has room on both sides.
+bridge_side  = 3.5;   // free space left of the USB bridge and right of the OBD2 bridge
+usb_bridge_y = 13;    // bridge centre, distance from the back wall
+obd_bridge_y = 5.5;
 
 /* [Layout] */
 gap_left   = 5;    // left wall to NUCLEO (room for the clips)
@@ -154,17 +159,18 @@ snap_z = base_wall_h + lip_h - 3;
 // cables in the corner right of the transceiver module, leaving through the back wall
 tie_bridge_h = tie_t + 0.4 + 1.2;
 cable_zone_x0 = vp_pos.x + vp_f.x + 1;
-usb_x = cable_zone_x0 + (usb_cable_d + 3)/2;
-obd_x = in_x - (obd_cable_d + 3)/2 - 0.5;
+usb_x = cable_zone_x0 + bridge_side + usb_cable_d/2;
+obd_x = in_x - bridge_side - obd_cable_d/2;
 cable_z = function(d) tie_bridge_h + d/2;
-bridge_y = in_y - 6;
 
 oled_c   = [mods_x + mods_w/2, in_y/2];       // OLED PCB centre
 oled_pos = oled_c - oled_pcb/2;               // PCB bottom-left corner
 
 echo(str("Interior ", in_x, " x ", in_y, " x ", in_z, " mm; outside ",
          out_x, " x ", out_y, " x ", in_z + floor_t + lid_t, " mm"));
-assert(obd_x - (obd_cable_d + 3)/2 > usb_x + (usb_cable_d + 3)/2, "cable zone too small");
+// the bridges sit at different distances from the wall, so they may be close in X
+assert(obd_x - obd_cable_d/2 - (usb_x + usb_cable_d/2) >= 0.5, "cable zone too small");
+echo(str("Cable bridges: ", obd_x - obd_cable_d/2 - (usb_x + usb_cable_d/2), " mm apart"));
 
 // ---------------------------------------------------------------- helpers
 module interior_2d() { offset(1) offset(-1) square([in_x, in_y]); }
@@ -255,7 +261,7 @@ module ridge(len, d) {
 
 // Floor bridge with a tunnel for a cable tie, under a cable running along Y.
 module tie_bridge(cable_d) {
-    w = cable_d + 3;          // across the cable
+    w = cable_d;              // across the cable
     l = tie_w + 3;            // along the cable
     difference() {
         union() {
@@ -311,9 +317,12 @@ module base() {
             translate([in_x/2, in_y/2, -floor_t]) mirror([1, 0, 0]) mirror([0, 0, 1])
                 face_text([bottom_text], 10, false, bottom_text_w);
     }
-    // fillet along the floor/wall corner inside
+    // fillet along the floor/wall corner inside (kept inside: nothing grows out of the walls)
     difference() {
-        foot_fillet(1.2) difference() { offset(r = band_t) interior_2d(); interior_2d(); }
+        intersection() {
+            foot_fillet(1.2) difference() { offset(r = band_t) interior_2d(); interior_2d(); }
+            linear_extrude(2) interior_2d();
+        }
         for (c = [[usb_x, usb_cable_d], [obd_x, obd_cable_d]])
             translate([c[0], in_y - 1, cable_z(c[1])]) rotate([-90, 0, 0]) cylinder(h = 10, d = c[1] + 2*clr);
     }
@@ -331,8 +340,8 @@ module base() {
     translate(mcp_pos) module_holder(mcp_size, mcp_pcb_t, mcp_clip_x, holes = mcp_holes);
     translate(vp_pos)  module_holder(vp_size, vp_pcb_t, vp_clip_x, ledge = vp_ledge);
     // cable-tie bridges
-    translate([usb_x, bridge_y, 0]) tie_bridge(usb_cable_d);
-    translate([obd_x, bridge_y, 0]) tie_bridge(obd_cable_d);
+    translate([usb_x, in_y - usb_bridge_y, 0]) tie_bridge(usb_cable_d);
+    translate([obd_x, in_y - obd_bridge_y, 0]) tie_bridge(obd_cable_d);
 }
 
 // ---------------------------------------------------------------- lid
@@ -380,7 +389,10 @@ module lid() {
         translate([obd_x + 2, in_y - 3, in_z + lid_t]) face_text(["OBD2"], 2.5, false);
     }
     // fillet along the ceiling/wall corner inside
-    translate([0, 0, in_z]) head_fillet(1.0) difference() { offset(r = band_t) interior_2d(); offset(r = inner) interior_2d(); }
+    intersection() {
+        translate([0, 0, in_z]) head_fillet(1.0) difference() { offset(r = band_t) interior_2d(); offset(r = inner) interior_2d(); }
+        translate([0, 0, in_z - 2]) linear_extrude(2.01) offset(r = inner) interior_2d();
+    }
     // light pipe tube with a filleted root
     if (light_pipe)
         translate([nucleo_pos.x + nucleo_ld2.x, nucleo_pos.y + nucleo_ld2.y, 0])
