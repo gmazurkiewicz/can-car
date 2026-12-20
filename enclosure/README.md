@@ -49,6 +49,9 @@ OBD2 cable.
   long side; their ridges click into windows in the lid walls. To open, press the ridges in
   through the windows, or lever the lid up with a flat screwdriver in the notch at the bottom of
   a short lid wall. Too loose or too tight: change `snap_d` (ridge height) or `lid_fit`.
+- Texts: "CAN you fix my Mazda?" on the lid top and "Yes, I CAN" under the base, engraved
+  0.6 mm. Both faces lie on the print bed, so engraved text keeps them flat. For raised text set
+  `text_style = "raised"`; the part then needs supports or another orientation.
 - Strain relief: a cable tie through the tunnel in the floor bridge next to each cable hole.
 - Light pipe: a short piece of 3 mm clear rod or transparent filament in the lid tube above LD2.
 - Before closing: termination removed on both modules (see [../docs/wiring.md](../docs/wiring.md)).

@@ -99,7 +99,18 @@ nucleo_clip_hook = 1.0;  // overlap with the PCB = hook - clr
 light_pipe    = true;  // tube from the lid down to LD2 (put a 3 mm clear rod / filament in it)
 light_pipe_d  = 3.2;
 reset_hole    = false; // paper-clip hole above the reset button
-label         = "can-car";
+
+/* [Texts] */
+top_text      = "CAN you fix my Mazda?";   // on the lid top
+bottom_text   = "Yes, I CAN";              // under the base
+// "engraved" (default): cut into the surface. Both faces lie on the print bed, so they stay
+// flat and need no supports. "raised": stands out of the surface, but then the part no longer
+// lies flat on the bed (print it with supports, or change the orientation).
+text_style    = "engraved"; // [engraved, raised]
+text_depth    = 0.6;
+text_font     = "Liberation Sans:style=Bold";
+top_text_w    = 100;   // text width on the lid (leaves room for the USB / OBD2 marks)
+bottom_text_w = 110;
 
 // ---------------------------------------------------------------- derived layout
 mod_frame = function(s) [s.x + 2*clr + 2*frame_t, s.y + 2*clr + 2*frame_t];
@@ -238,8 +249,22 @@ module tie_bridge(len = 10) {
     }
 }
 
+// Text of a given width on a face: engraved into it or raised from it. Local frame: the face
+// is z = 0, the outside is +z.
+module face_text(t, w, size = 10, raised = false) {
+    translate([0, 0, raised ? -0.01 : -text_depth])
+        linear_extrude(text_depth + 0.01 + (raised ? 0 : 1))
+            resize([w, 0], auto = true)
+                text(t, size = size, font = text_font, halign = "center", valign = "center");
+}
+
 // ---------------------------------------------------------------- base
 module base() {
+    raised = text_style == "raised";
+    // bottom text, read from below (mirrored in X)
+    if (raised)
+        translate([in_x/2, in_y/2, -floor_t]) mirror([1, 0, 0]) mirror([0, 0, 1])
+            face_text(bottom_text, bottom_text_w, raised = true);
     difference() {
         union() {
             translate([-wall, -wall, -floor_t]) rrect([out_x, out_y], 3, floor_t + base_wall_h);
@@ -252,6 +277,9 @@ module base() {
         }
         // interior
         translate([0, 0, 0]) rrect([in_x, in_y], 1, in_z + 1);
+        if (!raised)
+            translate([in_x/2, in_y/2, -floor_t]) mirror([1, 0, 0]) mirror([0, 0, 1])
+                face_text(bottom_text, bottom_text_w);
         // slots on both sides of each tongue
         for (x = snap_x, sx = [-1, 1], y = [-lip_t - 1, in_y - 1])
             translate([x + sx * (snap_w/2 + snap_slot/2) - snap_slot/2, y, base_wall_h])
@@ -309,14 +337,20 @@ module lid() {
         if (reset_hole)
             translate([nucleo_pos.x + nucleo_reset.x, nucleo_pos.y + nucleo_reset.y, in_z - 1])
                 cylinder(h = lid_t + 2, d = 2);
-        // engraved label and channel marks
-        translate([in_x / 2, in_y / 2, in_z + lid_t - 0.6])
-            linear_extrude(1) text(label, size = 8, halign = "center", valign = "center");
+        // top text and engraved cable marks
+        if (text_style != "raised")
+            translate([in_x / 2, in_y / 2, in_z + lid_t]) face_text(top_text, top_text_w);
         translate([in_x - 4, obd_y, in_z + lid_t - 0.6])
             linear_extrude(1) text("OBD2", size = 4, halign = "right", valign = "center");
         translate([4, usb_y, in_z + lid_t - 0.6])
             linear_extrude(1) text("USB", size = 4, halign = "left", valign = "center");
     }
+}
+
+// raised top text goes on top of the lid, outside the difference above
+module lid_raised_text() {
+    if (text_style == "raised")
+        translate([in_x / 2, in_y / 2, in_z + lid_t]) face_text(top_text, top_text_w, raised = true);
 }
 
 // ---------------------------------------------------------------- ghosts for checking
@@ -342,9 +376,9 @@ module ghosts() {
 }
 
 if (part == "base") base();
-else if (part == "lid") translate([0, 0, in_z + lid_t]) rotate([180, 0, 0]) lid();
+else if (part == "lid") translate([0, 0, in_z + lid_t]) rotate([180, 0, 0]) { lid(); lid_raised_text(); }
 else {
     color("gainsboro") base();
     ghosts();
-    color("dimgray", 0.35) translate([0, 0, 30]) lid();
+    color("dimgray", 0.35) translate([0, 0, 30]) { lid(); lid_raised_text(); }
 }
