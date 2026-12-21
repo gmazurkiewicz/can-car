@@ -184,18 +184,29 @@ unit does.
 - An active MS-CAN at the same time adds about 25 %.
 - Real load in the car is usually 30–60 %.
 
-**Assumption: 2 Mbaud to start, 3–4 Mbaud if the SoC UART supports it (verify).** The SoC side is a
-Qualcomm GENI UART; whether its RTS/CTS pins are muxed in the stock devicetree is not visible from
-sysfs (only a `default` pinctrl state), so flow control is checked in the phase 1 link test. That covers full
-capture of both buses with margin. 115200 baud (the Arduino default) would not cover it.
+115200 baud (the Arduino default) would not cover this.
 
-Requirements:
+**Measured in phase 1 (2026-12-21), with the MCU's test generator and 8-byte frames:**
 
-- DMA on both sides, and RTS/CTS hardware flow control.
-- A 256 KB RX ring buffer on the MCU (the STM32U585 has 786 KB of RAM). It holds several seconds of
-  full traffic, so Linux scheduling hiccups lose nothing.
-- Frames sent in batches (flushed every 1 ms or when a batch fills), not one at a time.
-- Drop counters reported to Linux, so an incomplete capture is always visible.
+| Link baud rate | Maximum without loss | Margin over worst-case HS-CAN |
+|----------------|----------------------|-------------------------------|
+| 2 Mbaud        | ~9,200 frames/s      | ~2×                           |
+| 3 Mbaud        | ~13,400 frames/s     | ~3×                           |
+| **4 Mbaud** (default) | **~18,400 frames/s** | **~4×**                |
+
+- RTS/CTS works on both sides: the Linux devicetree muxes four pins (TX, RX, CTS, RTS) to the
+  GENI UART.
+- No packet has failed its CRC in any test.
+- A 60 s run at 5,000 frames/s (300,000 frames) lost nothing.
+- Above the limit, losses show up where they should: in the MCU ring counter.
+
+How it is built:
+
+- **MCU:** interrupt-driven UART with the LPUART FIFO, no DMA. TX goes through a 32 KB ring.
+- **MCU RX ring:** 4,096 frames (~80 KB). Frames are sent in batches of up to ~26, flushed every 1 ms or
+  when a batch fills.
+- **Drop counters** at every stage (MCU ring, link CRC, vcan write) are reported to Linux, so an
+  incomplete capture is always visible.
 
 ### 5.3 Protocol ("canlink")
 
@@ -213,27 +224,40 @@ MCU → host:
 | `HELLO`     | protocol version, firmware version, channel count, capabilities               |
 | `RX_BATCH`  | n × { ts_us:u32, id:u32 (bit 31 extended, bit 30 RTR), ch:u8, flags:u8, len:u8, data[len] } |
 | `TX_DONE`   | seq:u16, ts_us:u32, result:u8 (ok / aborted / bus-off / timeout)               |
-| `STATUS`    | ch, state (active / warning / passive / bus-off / stopped), tec, rec, rx_overrun, link_drops, bus_errors; sent on every change and once per second |
+| `STATUS`    | ch, state (active / warning / passive / bus-off / stopped), tec, rec, flags (started, host lost), mode, bit rate, counters (RX, TX, controller overrun, ring drops, TX errors, bus errors, test frames, bad host packets, host overflow), uptime; sent on every change and once per second |
 | `ACK`/`NAK` | seq of the command, error code                                                 |
 
 Host → MCU:
 
 | Type        | Payload                                                                       |
 |-------------|-------------------------------------------------------------------------------|
-| `TX`        | seq:u16, ch, id, flags, len, data                                              |
+| `TX`        | ch, id, flags, len, data                                                       |
 | `CONFIG`    | ch, bit rate, sample point, mode (listen-only / normal / loopback)             |
 | `FILTERS`   | ch, list of id/mask pairs (empty = accept all)                                 |
 | `START`/`STOP` | ch                                                                         |
 | `BUS_SELECT`| hs / ms (phase 2: relay and bit rate)                                          |
 | `HEARTBEAT` | sent every 500 ms                                                              |
+| `HELLO`     | asks the MCU for its `HELLO`                                                   |
+| `TEST_GEN`  | rate, count, length: the MCU generates numbered frames (ID 0x5A5) into its RX ring, for link tests without a bus |
+| `RESET_STATS` | clears the counters                                                         |
+
+Every host command starts with a 16-bit sequence number. The MCU answers with `ACK`/`NAK`, `TX`
+with `TX_DONE`, and `HEARTBEAT` is not answered. The exact layouts are in
+[`unoq/firmware/src/proto.h`](../unoq/firmware/src/proto.h) and
+[`unoq/canlinkd/canlink_proto.py`](../unoq/canlinkd/canlink_proto.py).
 
 Rules:
 
-- **The MCU starts in listen-only mode and stops.** It never acknowledges or transmits on the car's
-  bus until the host explicitly asks for normal mode.
+- **The MCU starts in listen-only mode, stopped.** It never acknowledges or transmits on the car's
+  bus until the host explicitly asks for normal mode. `canlinkd` starts it in listen-only mode by
+  default too.
+- **Loopback mode** is the controller's internal loopback (`CAN_MODE_LOOPBACK | CAN_MODE_LISTENONLY`): the
+  TX pin stays recessive, so it is safe while connected to the car.
 - **Host watchdog:** after 2 s without `HEARTBEAT`, the MCU aborts pending TX and returns to
   listen-only mode. A crashed agent cannot leave the bus in a strange state.
-- **Timestamps:** a 32-bit µs counter wraps every 71 minutes, and `canlinkd` extends it to 64 bits.
+- **Timestamps:** a 32-bit µs counter (TIM2 at 1 MHz) wraps every 71 minutes. `canlinkd` does not use it
+  yet: frames written into `vcan` get the kernel's arrival time, a few ms after reception because of
+  batching. A capture mode that keeps the MCU timestamps is an open item (section 11).
 - **CAN FD:** the KF uses classic CAN; the `flags` byte reserves FDF/BRS/ESI bits for later.
 
 ### 5.4 SPI option
@@ -249,21 +273,33 @@ not planned unless phase 1 measurements require it.
 
 ### 6.1 How `can0` is created
 
-**Phase 1: `vcan` + `canlinkd` (user space).** `canlinkd` creates `vcan` interfaces named `can0`
-(HS) and `can1` (MS). It forwards frames between them and the UART:
+**Phase 1 (implemented): `vcan` + `canlinkd` (user space).**
 
-- **RX:** received frames are written into `can0`/`can1` with their MCU timestamps.
-- **TX:** frames that applications send on `can0` are read by `canlinkd` through a raw socket. Its
-  own writes are not echoed back to it, so there is no loop.
-- **Status:** bit rate, mode and bus state go through a control socket (`/run/canlinkd.sock`) and a
-  CLI `canlink`:
-  - `canlink status`, `canlink bitrate can0 500000`, `canlink mode can0 listen|normal`, `canlink select ms`
-  - `canlink stats`: drops, overruns, TEC/REC
+- **Interface:** `can-car-vcan.service` (system unit, root) creates `can0` (HS). `can1` (MS) follows
+  in phase 2.
+- **Daemon:** [`canlinkd`](../unoq/canlinkd/canlinkd.py) is Python with the standard library only, so
+  nothing needs to be installed. It runs as a systemd **user** service of `arduino`, so
+  `scripts/unoq-deploy.sh` can update and restart it over SSH without sudo.
+- **RX:** received frames are written into `can0`.
+- **TX:** frames that applications send on `can0` are read by `canlinkd` through a raw socket and
+  sent as `TX` commands. Its own writes are not echoed back to it, so there is no loop. Other
+  applications see a sent frame when it is sent; `TX_DONE` results are counted in the statistics.
+- **Status and control:** a JSON-lines control socket (`$XDG_RUNTIME_DIR/canlinkd.sock`, i.e.
+  `/run/user/1000/canlinkd.sock`) and the CLI [`canlink`](../unoq/canlinkd/canlink):
+  - `canlink status`: bus state, TEC/REC, counters and losses at every stage
+  - `canlink mode normal|listen|loopback`, `canlink bitrate 500000 [sample point]`
+  - `canlink start|stop`, `canlink filters ID/MASK ...`, `canlink testgen RATE [COUNT]`,
+    `canlink reset-stats`, and `--json` for scripts
 
   Real CAN state does not pass through `vcan`, because `ip -details link` always reports the same
   state there.
-- **MTU:** on kernel 7.2 a new `vcan` interface defaults to the CAN XL MTU (2060). `canlinkd` sets
+- **Configuration is held by the daemon.** It is pushed to the MCU after every `HELLO`, which also
+  covers an MCU reset. When a `STATUS` differs from it (for example after the host watchdog forced
+  listen-only mode), it is pushed again.
+- **MTU:** on kernel 7.2 a new `vcan` interface defaults to the CAN XL MTU (2060). The vcan unit sets
   `mtu 16` (classic CAN), so applications cannot send CAN FD/XL frames the hardware path does not carry.
+- **CPU:** at 5,000 frames/s the daemon uses about half of one Cortex-A53 core. That is fine for
+  phase 1 (the board has four cores); a C rewrite of the frame path is an option if it matters.
 - **One controller, two buses (phase 2):** the interface of the bus that is not selected is set
   administratively down. Sending on it fails with `ENETDOWN` instead of going silently to the wrong
   bus.
@@ -318,20 +354,36 @@ If Arduino later ships a kernel with these options enabled, the DKMS package is 
 
 - Board `arduino_uno_q`, already in the Zephyr tree pinned by `west.yml`, so the existing manifest
   is reused.
-- Devicetree overlay:
-  - enable `fdcan1` on PA12/PA11,
-  - LPUART1 at 2 Mbaud with `hw-flow-control`,
-  - relay GPIO (phase 2).
-- Zephyr CAN API, as CANnectivity uses it:
-  - `can_add_rx_filter`,
-  - `can_set_state_change_callback`,
+Implemented in [`unoq/firmware/`](../unoq/firmware/) (version 0.1.0):
+
+- Board `arduino_uno_q`, already in the Zephyr tree pinned by `west.yml`, so the existing manifest
+  is reused.
+- Devicetree overlay ([`boards/arduino_uno_q.overlay`](../unoq/firmware/boards/arduino_uno_q.overlay)):
+  - `fdcan1` on PA12/PA11, kernel clock PLL1_Q = 160 MHz,
+  - LPUART1 with its FIFO enabled,
+  - TIM2 as a 1 MHz free-running counter for RX timestamps.
+- Kconfig:
+  - `CONFIG_CANLINK_UART_BAUD` (default 4,000,000),
+  - `CONFIG_CANLINK_UART_FLOW_CONTROL` (default y),
+  - `CONFIG_CANLINK_HOST_TIMEOUT_MS` (default 2000).
+
+  The UART is configured at run time.
+- Zephyr CAN API:
+  - `can_add_rx_filter` (accept all: one standard and one extended filter),
+  - `can_add_state_change_callback`,
   - `can_get_state` for TEC/REC,
-  - `can_set_mode` (`CAN_MODE_LISTENONLY`, `CAN_MODE_LOOPBACK`),
-  - hardware timestamps (`CONFIG_CAN_RX_TIMESTAMP`).
-- UART async API with DMA.
-- Logging over **SEGGER RTT**, as in the existing debug build. The UNO Q needs no extra wiring for
-  this, because Linux owns SWD and OpenOCD's RTT server reads the log (section 8).
-- Status LED: one of the board's RGB LEDs, with the same fault patterns as on the NUCLEO.
+  - `can_set_mode`,
+  - `CONFIG_CAN_STATS` for overruns and bus errors.
+- **One thread does all the work.** Interrupt handlers (CAN RX, TX completion, UART, test generator)
+  only fill rings and wake it.
+- Build variants:
+  - release: `west build -b arduino_uno_q can-car/unoq/firmware`
+  - debug, with logs over **SEGGER RTT**: add `-- -DEXTRA_CONF_FILE=debug.conf`. No extra wiring is
+    needed, because Linux owns SWD (section 8).
+- **LEDs:**
+  - green blinks while started and is steady while stopped,
+  - red lights for bus-off, error-passive or host lost.
+- **Not done yet:** bus select (`BUS_SELECT` answers "not supported"); CAN FD.
 
 ## 8. Development workflow over SSH
 
@@ -344,7 +396,10 @@ The developer, or Claude Code, works on the PC and controls the board over SSH (
 | Flash             | `scp build/zephyr/zephyr.elf unoq:/tmp/` and OpenOCD on the board (command below), wrapped in `scripts/unoq-flash.sh`. No sudo needed (`gpiod` group) |
 | Debug             | `ssh -L 13333:localhost:3333 unoq arduino-debug` (GDB server on the board), then on the PC `arm-zephyr-eabi-gdb build/zephyr/zephyr.elf -ex "target extended-remote :13333"`. `west debug -r openocd` would start a local OpenOCD, so it is not used. Stop the board's OpenOCD afterwards (Ctrl+C on the ssh session), because it holds the SWD GPIO lines |
 | MCU logs          | [`scripts/unoq-rtt.sh`](../scripts/unoq-rtt.sh): OpenOCD RTT server on the board, read with `nc` in the same SSH session; Ctrl+C stops both (the counterpart of `rtt.sh`). Firmware needs `CONFIG_USE_SEGGER_RTT=y` with the RTT console or the RTT log backend |
-| Linux logs        | `ssh unoq journalctl -fu canlinkd`                                       |
+| Deploy canlinkd   | [`scripts/unoq-deploy.sh`](../scripts/unoq-deploy.sh): rsync to `~/can-car/canlinkd`, install the user unit, restart, show `canlink status` |
+| Test without root | [`unoq/canlinkd/devtest.sh`](../unoq/canlinkd/devtest.sh) on the board: runs canlinkd and a command in a private network namespace with its own vcan `can0` (`unshare -rn`), e.g. `./devtest.sh -- './linktest.py --rate 8000'`. Stop the canlinkd service first, because both open `/dev/ttyHS1` |
+| Link test         | `linktest.py`: test generator → link → canlinkd → `can0`, counts gaps and attributes losses to their stage |
+| Linux logs        | `ssh unoq journalctl --user -fu canlinkd`                                |
 | CAN tools         | `ssh unoq candump -ta can0`, `canlink status`, `cansniffer can0`          |
 | Python code       | rsync to the board, run in a venv there; the same code runs on the PC against the NUCLEO |
 
@@ -362,8 +417,7 @@ SWD is bit-banged through GPIOs; flashing and verifying the 20 KB blinky took ab
 
 Board discovery was done on 2026-12-20/21; the results are in section 4a.
 
-Next, a link test: firmware that sends a synthetic stream of 5,000 frames/s, with a counter on the
-Linux side checking for gaps at 2, 3 and 4 Mbaud.
+The link test results are in section 5.2.
 
 ## 9. Higher-level software
 
@@ -487,7 +541,12 @@ session (requests, responses, the agent's conclusions) is logged.
 
 ## 11. Open items
 
-- Maximum baud rate of the GENI UART on `/dev/ttyHS1`, and whether RTS/CTS work (phase 1 link test).
+- **First test on a real bus:** transceiver on D4/D5, listen-only on the car's HS-CAN, then
+  normal mode with an OBD2 request.
+- **Capture with MCU timestamps:** `vcan` frames carry the kernel's arrival time. Options: a
+  `canlink capture` command writing candump logs with MCU time, or the later kernel driver.
+- **canlinkd CPU use** (~50 % of one core at 5,000 frames/s): fine for now; rewrite the frame
+  path in C if the agent needs the headroom.
 - What gpiochip1 line 70 signals to the MCU (driven high by the router once ready; probably unused by can-car).
 - MS-CAN pins and bit rate on this car (measure).
 - Power bank runtime with Wi-Fi active, and clean shutdown when the battery runs low.
@@ -498,17 +557,17 @@ session (requests, responses, the agent's conclusions) is logged.
 | Phase | Content                                                                              | Done when |
 |-------|--------------------------------------------------------------------------------------|-----------|
 | 0     | **Done** 2026-12-21: board discovery, flash, GDB and RTT from the PC over SSH, `vcan`/`can-isotp` via DKMS | flash, GDB and RTT work from scripts; `modprobe vcan` works |
-| 1     | `canlink` firmware (HS-CAN), `canlinkd` + `vcan`, link throughput test                | `candump can0` in the car; 0 drops at full load in loopback |
+| 1     | `canlink` firmware (HS-CAN), `canlinkd` + `vcan`, link throughput test. **Bench part done** 2026-12-21: 0 drops up to ~18,400 frames/s at 4 Mbaud, TX in loopback, host watchdog | `candump can0` in the car |
 | 2     | `cx5diag`: OBD2, discovery scan, DTC reading; MS-CAN relay                            | vehicle profile for the KF with modules on both buses |
 | 3     | Agent: tools, safety gate, MCP server, standalone loop, web UI                        | agent produces a diagnosis report from a real scan |
 | 4     | Options: SPI transport, kernel driver, MCP2515 for simultaneous capture, power from the car | as needed |
 
-## 13. Proposed repository layout
+## 13. Repository layout
 
 ```
 unoq/firmware/      Zephyr application "canlink" (board arduino_uno_q)
-unoq/canlinkd/      Linux daemon + canlink CLI
-unoq/systemd/       service units
+unoq/canlinkd/      Linux daemon, canlink CLI, linktest.py, devtest.sh
+unoq/systemd/       unoq-mcu-boot, can-car-vcan (system), canlinkd (user)
 unoq/dkms/          out-of-tree vcan + can-isotp (DKMS)
 cx5diag/            Python package (shared with the NUCLEO setup)
 agent/              tool definitions, MCP server, agent loop

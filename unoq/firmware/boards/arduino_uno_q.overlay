@@ -1,0 +1,36 @@
+/* SPDX-License-Identifier: Apache-2.0 */
+
+/ {
+	chosen {
+		zephyr,canbus = &fdcan1;
+	};
+
+	aliases {
+		canlink-uart = &lpuart1;
+		canlink-counter = &counter2;
+	};
+};
+
+/* CAN on JDIGITAL: FDCAN1_TX = PA12 (D4), FDCAN1_RX = PA11 (D5). Kernel clock PLL1_Q = 160 MHz. */
+&fdcan1 {
+	status = "okay";
+	pinctrl-0 = <&fdcan1_rx_pa11 &fdcan1_tx_pa12>;
+	pinctrl-names = "default";
+	clocks = <&rcc STM32_CLOCK_BUS_APB1_2 0x00000200>,
+		 <&rcc STM32_SRC_PLL1_Q FDCAN1_SEL(1)>;
+};
+
+/* Link to the QRB2210 (Linux /dev/ttyHS1). Baud rate and flow control are set at run time. */
+&lpuart1 {
+	fifo-enable;
+};
+
+/* 32-bit free-running timer for RX timestamps: 160 MHz / (159 + 1) = 1 MHz. */
+&timers2 {
+	status = "okay";
+	st,prescaler = <159>;
+
+	counter2: counter {
+		status = "okay";
+	};
+};

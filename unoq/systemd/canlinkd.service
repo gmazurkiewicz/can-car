@@ -1,0 +1,15 @@
+# canlinkd as a systemd *user* service of the arduino user, so that it can be
+# deployed and restarted over SSH without sudo (scripts/unoq-deploy.sh).
+# Needs lingering (sudo loginctl enable-linger arduino) to start at boot, and
+# can0 from can-car-vcan.service.
+[Unit]
+Description=canlinkd: canlink firmware <-> SocketCAN bridge
+
+[Service]
+ExecStartPre=/bin/sh -c 'until ip link show can0 >/dev/null 2>&1; do sleep 1; done'
+ExecStart=/usr/bin/python3 %h/can-car/canlinkd/canlinkd.py --socket %t/canlinkd.sock
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=default.target

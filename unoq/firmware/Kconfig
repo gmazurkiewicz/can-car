@@ -1,0 +1,27 @@
+# SPDX-License-Identifier: Apache-2.0
+
+menu "canlink"
+
+config CANLINK_UART_BAUD
+	int "Baud rate of the link to Linux (LPUART1)"
+	default 4000000
+	help
+	  Must match canlinkd's --baud.
+
+config CANLINK_UART_FLOW_CONTROL
+	bool "RTS/CTS hardware flow control on the link to Linux"
+	default y
+	help
+	  Must match canlinkd's --flow-control / --no-flow-control.
+
+config CANLINK_HOST_TIMEOUT_MS
+	int "Host watchdog timeout in milliseconds"
+	default 2000
+	help
+	  Without a HEARTBEAT from the host for this long, pending
+	  transmissions are aborted and the controller returns to
+	  listen-only mode.
+
+endmenu
+
+source "Kconfig.zephyr"

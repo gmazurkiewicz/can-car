@@ -7,7 +7,7 @@
 [Unit]
 Description=Boot the STM32U585 from flash (BOOT0 low, reset pulse)
 After=local-fs.target
-Before=canlinkd.service
+Before=can-car-vcan.service
 
 [Service]
 Type=oneshot

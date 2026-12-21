@@ -1,0 +1,120 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
+"""canlink: control canlinkd (bit rate, mode, filters, bus status)."""
+
+import argparse
+import glob
+import json
+import os
+import socket
+import sys
+
+def default_socket() -> str:
+    """$CANLINK_SOCKET, else the socket of canlinkd running as a user service."""
+    if "CANLINK_SOCKET" in os.environ:
+        return os.environ["CANLINK_SOCKET"]
+    found = sorted(glob.glob("/run/user/*/canlinkd.sock"))
+    return found[0] if found else f"/run/user/{os.getuid()}/canlinkd.sock"
+
+
+SOCKET = default_socket()
+
+
+def request(path: str, req: dict) -> dict:
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+        s.connect(path)
+        s.sendall((json.dumps(req) + "\n").encode())
+        buf = b""
+        while not buf.endswith(b"\n"):
+            chunk = s.recv(65536)
+            if not chunk:
+                break
+            buf += chunk
+    return json.loads(buf)
+
+
+def print_status(r: dict):
+    mcu = r.get("mcu")
+    hello = r.get("hello") or {}
+    link = r["link"]
+    print(f"interface   {r['interface']}  (daemon up {r['uptime_s']} s)")
+    print(f"link        {link['device']} {link['baud']} baud, flow control "
+          f"{'on' if link['flow_control'] else 'off'}")
+    print(f"firmware    {hello.get('firmware', '?')}, protocol {hello.get('protocol', '?')}")
+    if mcu is None:
+        print("bus         no status from the MCU yet")
+    else:
+        print(f"bus         {mcu['state']}, {mcu['mode']}, "
+              f"{'started' if mcu['started'] else 'stopped'}, {mcu['bitrate']} bit/s"
+              f"{', HOST WATCHDOG EXPIRED' if mcu.get('host_lost') else ''}")
+        print(f"errors      TEC {mcu['tec']}  REC {mcu['rec']}  bus errors {mcu['bus_errors']}  "
+              f"TX errors {mcu['tx_errors']}")
+        print(f"frames      RX {mcu['rx_frames']}  TX {mcu['tx_frames']}  "
+              f"test generator {mcu['gen_frames']}")
+        print(f"lost        controller overrun {mcu['rx_overrun']}  MCU ring {mcu['rx_dropped']}  "
+              f"host->MCU bad {mcu['link_rx_bad']}  overflow {mcu['link_rx_overflow']}")
+    dm = r["daemon"]
+    print(f"daemon      to vcan {dm['frames_to_vcan']}  vcan drops {dm['vcan_drops']}  "
+          f"from vcan {dm['frames_from_vcan']}  TX ok {dm['tx_ok']}  TX failed {dm['tx_failed']}  "
+          f"bad packets {dm['link_rx_bad']}  MCU resets {dm['mcu_resets']}")
+    f = r["desired"]["filters"]
+    print("filters     " + (", ".join(f"{i:#x}/{m:#x}" for i, m in f) if f else "accept all"))
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--socket", default=SOCKET)
+    p.add_argument("--json", action="store_true", help="print the raw JSON reply")
+    sub = p.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("status", help="bus state, error counters, statistics")
+    m = sub.add_parser("mode", help="normal | listen | loopback")
+    m.add_argument("mode", choices=["normal", "listen", "loopback"])
+    b = sub.add_parser("bitrate", help="set the bit rate (and sample point in permille)")
+    b.add_argument("bitrate", type=int)
+    b.add_argument("sample_point", type=int, nargs="?", default=0)
+    sub.add_parser("start")
+    sub.add_parser("stop")
+    f = sub.add_parser("filters", help="id/mask pairs (hex); none = accept all; "
+                                       "add 0x80000000 to the id for extended IDs")
+    f.add_argument("filters", nargs="*", metavar="ID/MASK")
+    t = sub.add_parser("testgen", help="MCU test frame generator (ID 0x5A5); rate 0 stops it")
+    t.add_argument("rate", type=int, help="frames per second")
+    t.add_argument("count", type=int, nargs="?", default=0, help="0 = endless")
+    t.add_argument("len", type=int, nargs="?", default=8)
+    sub.add_parser("reset-stats")
+    a = p.parse_args()
+
+    if a.cmd == "status":
+        req = {"cmd": "status"}
+    elif a.cmd == "mode":
+        req = {"cmd": "config", "mode": a.mode}
+    elif a.cmd == "bitrate":
+        req = {"cmd": "config", "bitrate": a.bitrate, "sample_point": a.sample_point}
+    elif a.cmd == "filters":
+        pairs = []
+        for item in a.filters:
+            i, _, m = item.partition("/")
+            pairs.append([int(i, 16), int(m or "1fffffff", 16)])
+        req = {"cmd": "filters", "filters": pairs}
+    elif a.cmd == "testgen":
+        req = {"cmd": "testgen", "rate": a.rate, "count": a.count, "len": a.len}
+    elif a.cmd == "reset-stats":
+        req = {"cmd": "reset_stats"}
+    else:
+        req = {"cmd": a.cmd}
+
+    try:
+        r = request(a.socket, req)
+    except OSError as e:
+        sys.exit(f"canlink: cannot reach canlinkd at {a.socket}: {e}")
+    if a.json:
+        print(json.dumps(r, indent=2))
+    elif not r.get("ok"):
+        sys.exit(f"canlink: {r.get('error')}")
+    elif a.cmd == "status":
+        print_status(r)
+    sys.exit(0 if r.get("ok") else 1)
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,17 @@
+# SocketCAN interface for canlinkd: a vcan named can0 (HS-CAN), classic CAN MTU.
+# Creating network interfaces needs root, so this is a system unit; canlinkd
+# itself runs as a user service (unoq/systemd/canlinkd.service).
+[Unit]
+Description=can-car SocketCAN interface can0 (vcan)
+After=systemd-modules-load.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/sh -c 'ip link show can0 >/dev/null 2>&1 || ip link add dev can0 type vcan'
+ExecStart=/usr/sbin/ip link set dev can0 mtu 16
+ExecStart=/usr/sbin/ip link set dev can0 up
+ExecStop=/usr/sbin/ip link del dev can0
+
+[Install]
+WantedBy=multi-user.target
