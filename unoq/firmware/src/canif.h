@@ -53,6 +53,9 @@ uint8_t canif_send(uint16_t seq, uint32_t id, uint8_t len, const uint8_t *data);
 /* Host watchdog expired: abort transmissions and fall back to listen-only. */
 void canif_host_lost(void);
 
+/* In normal mode, drop to listen-only once the bus left error-active (main loop) */
+void canif_poll_guard(void);
+
 void canif_test_gen(uint32_t rate, uint32_t count, uint8_t len);
 
 bool canif_rx_pop(struct canif_rx *out);

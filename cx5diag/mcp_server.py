@@ -7,8 +7,9 @@ Claude Code on the PC with:
 
     claude mcp add cx5diag -- ssh unoq can-car/bin/cx5diag-mcp
 
-Tools are exactly cx5diag.api; the allow-list in cx5diag.safety applies to
-every request, so the agent cannot write, reset, unlock or flash an ECU.
+Tools are cx5diag.api without clear_dtcs: erasing fault memory takes a
+person running the CLI. The allow-list in cx5diag.safety applies to every
+request, and canlinkd applies it again to every frame on the bus.
 """
 
 import json
@@ -27,8 +28,11 @@ anything else makes sense. vehicle_info and obd_dtcs need the ignition on.
 Modules are addressed by request ID ('0x7E0') or by a name stored with name_module.
 The profile keeps what was learned about the car between sessions: after scan_modules,
 identify modules (module_identification, read_did) and name them.
-Only reading is possible. clear_dtcs erases fault memory and freeze frames: call it with
-confirm=true only after the user explicitly agreed, and record the DTCs first."""
+Before the first request, bus_health must report ready_to_transmit; otherwise say why
+(not_ready_because) and do not retry blindly. Only reading is possible. These tools cannot
+clear DTCs: if clearing makes sense, record the DTCs and freeze frames first, then give the user
+the command to run themselves: ssh unoq can-car/bin/cx5diag clear obd --yes (or a module ID
+instead of obd)."""
 
 _STR_LIST = {"type": "array", "items": {"type": "string"}}
 _MODULE = {"type": "string", "description": "request ID such as '0x7E0', or a module name"}
@@ -80,11 +84,6 @@ TOOLS = [
      {"seconds": {"type": "number", "minimum": 0.5, "maximum": 300, "default": 5},
       "ids": {**_STR_LIST, "description": "hex CAN IDs to keep (default all)"}},
      [], lambda a: api.capture(a.get("seconds", 5), a.get("ids")), _RO),
-    ("clear_dtcs", "Erase DTCs and freeze frames: target 'obd' (all OBD ECUs) or one module. "
-     "Irreversible. Only with confirm=true after the user explicitly agreed.",
-     {"target": {"type": "string"}, "confirm": {"type": "boolean", "default": False}},
-     ["target"], lambda a: api.clear_dtcs(a["target"], a.get("confirm", False)),
-     {"readOnlyHint": False, "destructiveHint": True, "idempotentHint": True}),
 ]
 _BY_NAME = {t[0]: t for t in TOOLS}
 _EXPECTED = (api.ApiError, obd2.ObdError, uds.UdsError, safety.SafetyError, IsoTpError,

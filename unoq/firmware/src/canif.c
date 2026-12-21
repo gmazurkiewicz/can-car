@@ -40,6 +40,7 @@ static int filter_count;
 
 static bool started;
 static bool host_lost;
+static bool tx_guard;
 static uint8_t mode = MODE_LISTEN_ONLY;
 static uint32_t bitrate = 500000;
 static uint16_t sample_point;
@@ -175,6 +176,7 @@ static void state_cb(const struct device *dev, struct can_state_change_callback 
 	ARG_UNUSED(state);
 	ARG_UNUSED(err_cnt);
 
+	/* Wakes the main loop, which also runs canif_poll_guard() */
 	atomic_set(&status_changed, 1);
 	if (wake_cb != NULL) {
 		wake_cb();
@@ -369,6 +371,7 @@ int canif_config(uint32_t new_bitrate, uint16_t new_sp, uint8_t new_mode)
 	err = apply_config(new_bitrate, new_sp, new_mode);
 	if (err == 0) {
 		host_lost = false;
+		tx_guard = false;
 	}
 	if (was_started && controller_start() == 0) {
 		started = true;
@@ -477,23 +480,46 @@ uint8_t canif_send(uint16_t seq, uint32_t id, uint8_t len, const uint8_t *data)
 	}
 }
 
+static void force_listen_only(void)
+{
+	bool was_started = started;
+
+	if (was_started) {
+		can_stop(can_dev); /* aborts pending transmissions */
+	}
+	apply_config(bitrate, sample_point, MODE_LISTEN_ONLY);
+	if (was_started) {
+		controller_start();
+	}
+	atomic_set(&status_changed, 1);
+}
+
 void canif_host_lost(void)
 {
 	if (mode == MODE_LISTEN_ONLY) {
 		return;
 	}
 	LOG_WRN("host watchdog expired: listen-only");
-	bool was_started = started;
-
-	if (was_started) {
-		can_stop(can_dev);
-	}
-	apply_config(bitrate, sample_point, MODE_LISTEN_ONLY);
-	if (was_started) {
-		controller_start();
-	}
+	force_listen_only();
 	host_lost = true;
-	atomic_set(&status_changed, 1);
+}
+
+/*
+ * Transmitting while the bus is not error-active means our frames, or our
+ * error frames, disturb it (wrong bit rate, wiring, termination). This also
+ * catches a bus that was already error-passive when normal mode was set.
+ */
+void canif_poll_guard(void)
+{
+	enum can_state state;
+
+	if (mode != MODE_NORMAL || !started || can_get_state(can_dev, &state, NULL) != 0 ||
+	    state == CAN_STATE_ERROR_ACTIVE) {
+		return;
+	}
+	LOG_WRN("bus not error-active while transmitting: listen-only");
+	force_listen_only();
+	tx_guard = true;
 }
 
 void canif_test_gen(uint32_t rate, uint32_t count, uint8_t len)
@@ -557,7 +583,8 @@ void canif_get_status(struct canif_status *out)
 	out->state = (uint8_t)state;
 	out->tec = cnt.tx_err_cnt;
 	out->rec = cnt.rx_err_cnt;
-	out->flags = (started ? STATUS_STARTED : 0) | (host_lost ? STATUS_HOST_LOST : 0);
+	out->flags = (started ? STATUS_STARTED : 0) | (host_lost ? STATUS_HOST_LOST : 0) |
+		     (tx_guard ? STATUS_TX_GUARD : 0);
 	out->mode = mode;
 	out->bitrate = bitrate;
 	out->rx_frames = stats.rx_frames;

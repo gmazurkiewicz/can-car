@@ -46,7 +46,8 @@ def print_status(r: dict):
     else:
         print(f"bus         {mcu['state']}, {mcu['mode']}, "
               f"{'started' if mcu['started'] else 'stopped'}, {mcu['bitrate']} bit/s"
-              f"{', HOST WATCHDOG EXPIRED' if mcu.get('host_lost') else ''}")
+              f"{', HOST WATCHDOG EXPIRED' if mcu.get('host_lost') else ''}"
+              f"{', TX GUARD TRIPPED (bus errors while transmitting)' if mcu.get('tx_guard') else ''}")
         print(f"errors      TEC {mcu['tec']}  REC {mcu['rec']}  bus errors {mcu['bus_errors']}  "
               f"TX errors {mcu['tx_errors']}")
         print(f"frames      RX {mcu['rx_frames']}  TX {mcu['tx_frames']}  "
@@ -56,7 +57,15 @@ def print_status(r: dict):
     dm = r["daemon"]
     print(f"daemon      to vcan {dm['frames_to_vcan']}  vcan drops {dm['vcan_drops']}  "
           f"from vcan {dm['frames_from_vcan']}  TX ok {dm['tx_ok']}  TX failed {dm['tx_failed']}  "
-          f"bad packets {dm['link_rx_bad']}  MCU resets {dm['mcu_resets']}")
+          f"bad packets {dm['link_rx_bad']}  MCU resets {dm['mcu_resets']}  "
+          f"TX blocked {dm.get('tx_blocked', 0)}")
+    tx = r.get("tx")
+    if tx:
+        lease = tx["lease"]
+        print(f"transmit    policy {tx['policy']}, " + (
+            f"lease held by pid {lease['pid']} ({lease['expires_in_s']} s left"
+            f"{', clearing allowed' if lease['allow_clear'] else ''})" if lease else "no lease")
+            + f"; bus {'ready' if tx['bus_not_ready'] is None else 'not ready: ' + tx['bus_not_ready']}")
     f = r["desired"]["filters"]
     print("filters     " + (", ".join(f"{i:#x}/{m:#x}" for i, m in f) if f else "accept all"))
 

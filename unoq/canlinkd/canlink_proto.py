@@ -42,6 +42,7 @@ MODE_NAMES = {v: k for k, v in MODES.items()}
 STATES = ["error-active", "error-warning", "error-passive", "bus-off", "stopped"]
 STATUS_STARTED = 0x01
 STATUS_HOST_LOST = 0x02
+STATUS_TX_GUARD = 0x04  # bus errors in normal mode forced listen-only
 
 TX_RESULTS = ["ok", "error", "queue-full", "not-started", "bus-off", "aborted", "bad-frame"]
 NAK_ERRORS = {1: "unknown command", 2: "bad length", 3: "bad channel", 4: "bad value",

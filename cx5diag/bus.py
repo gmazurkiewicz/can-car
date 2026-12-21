@@ -3,11 +3,11 @@
 
 On the UNO Q, canlinkd keeps the controller in listen-only mode: it never
 acknowledges or transmits on the car's bus. Diagnostic requests run inside
-transmitting(), which switches to normal mode for the duration and back.
-With any other adapter (no canlinkd socket) transmitting() changes nothing.
+transmitting(), which holds canlinkd's transmit lease for the duration.
 """
 
 import contextlib
+import fcntl
 import glob
 import json
 import os
@@ -47,22 +47,73 @@ def canlinkd(req: dict, path: str | None = None) -> dict:
     return reply
 
 
+class _Lease:
+    """A transmit lease from canlinkd, held on its own control connection.
+
+    canlinkd ends the lease when this connection closes, so a killed process
+    cannot leave the controller in normal mode.
+    """
+
+    def __init__(self, path: str, seconds: float, allow_clear: bool, wait: float):
+        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.sock.settimeout(wait + 10)
+        self.sock.connect(path)
+        self.file = self.sock.makefile("rwb")
+        reply = self._call({"cmd": "tx_acquire", "timeout": seconds, "wait": wait,
+                            "allow_clear": allow_clear})
+        if not reply.get("ok"):
+            self.close()
+            raise BusNotReady(f"canlinkd: {reply.get('error')}")
+
+    def _call(self, req: dict) -> dict:
+        self.file.write((json.dumps(req) + "\n").encode())
+        self.file.flush()
+        line = self.file.readline()
+        if not line:
+            raise RuntimeError("canlinkd closed the connection")
+        return json.loads(line)
+
+    def release(self) -> str | None:
+        """Why canlinkd ended the lease early (bus errors, timeout), or None."""
+        try:
+            reply = self._call({"cmd": "tx_release"})
+            return reply.get("revoked")
+        finally:
+            self.close()
+
+    def close(self):
+        self.file.close()
+        self.sock.close()
+
+
+class BusNotReady(RuntimeError):
+    pass
+
+
 @contextlib.contextmanager
-def transmitting():
-    """Allow transmitting for the duration of the block (UNO Q: normal mode)."""
+def transmitting(seconds: float = 60.0, allow_clear: bool = False, wait: float = 30.0):
+    """Allow transmitting diagnostic requests for the duration of the block.
+
+    UNO Q: a lease from canlinkd, which switches to normal mode only on a
+    healthy bus and filters every frame; waits up to `wait` seconds for another
+    process's lease. Other adapters: an exclusive lock between cx5diag processes.
+    """
     path = canlinkd_socket()
     if path is None:
-        yield
+        lockdir = os.environ.get("XDG_RUNTIME_DIR", "/tmp")
+        with open(os.path.join(lockdir, f"cx5diag-{interface()}.lock"), "w") as f:
+            fcntl.flock(f, fcntl.LOCK_EX)
+            yield
         return
-    mode = canlinkd({"cmd": "status"}, path)["desired"]["mode"]
-    if mode != "listen":
-        yield  # already normal, or loopback for tests
-        return
-    canlinkd({"cmd": "config", "mode": "normal"}, path)
+    lease = _Lease(path, seconds, allow_clear, wait)
     try:
         yield
-    finally:
-        canlinkd({"cmd": "config", "mode": "listen"}, path)
+    except BaseException:
+        lease.close()
+        raise
+    revoked = lease.release()
+    if revoked:
+        raise RuntimeError(f"canlinkd stopped transmitting during the operation: {revoked}")
 
 
 def health() -> dict:
@@ -82,7 +133,11 @@ def health() -> dict:
                            "mcu_ring": mcu.get("rx_dropped"),
                            "link_bad_packets": r["daemon"]["link_rx_bad"],
                            "vcan_drops": r["daemon"]["vcan_drops"]},
-                "host_watchdog_expired": mcu.get("host_lost")}
+                "host_watchdog_expired": mcu.get("host_lost"),
+                "tx_guard_tripped": mcu.get("tx_guard"),
+                "frames_blocked": r["daemon"].get("tx_blocked"),
+                "ready_to_transmit": (r.get("tx") or {}).get("bus_not_ready") is None,
+                "not_ready_because": (r.get("tx") or {}).get("bus_not_ready")}
     # A native SocketCAN adapter (e.g. the NUCLEO gs_usb): ask the kernel
     out = subprocess.run(["ip", "-details", "-statistics", "-json", "link", "show", "dev",
                           interface()], capture_output=True, text=True, check=True)

@@ -254,7 +254,11 @@ Rules:
 - **Loopback mode** is the controller's internal loopback (`CAN_MODE_LOOPBACK | CAN_MODE_LISTENONLY`): the
   TX pin stays recessive, so it is safe while connected to the car.
 - **Host watchdog:** after 2 s without `HEARTBEAT`, the MCU aborts pending TX and returns to
-  listen-only mode. A crashed agent cannot leave the bus in a strange state.
+  listen-only mode. A crashed canlinkd cannot leave the bus in a strange state.
+- **TX guard** (firmware 0.2.0): in normal mode, as soon as the bus is not error-active (error
+  warning, error passive or bus-off, whether it got there while transmitting or already was), the
+  MCU aborts pending TX, returns to listen-only and sets `STATUS_TX_GUARD` until the next `CONFIG`.
+  Wrong bit rate or wiring therefore cannot keep producing error frames on the car's bus.
 - **Timestamps:** a 32-bit µs counter (TIM2 at 1 MHz) wraps every 71 minutes. `canlinkd` does not use it
   yet: frames written into `vcan` get the kernel's arrival time, a few ms after reception because of
   batching. A capture mode that keeps the MCU timestamps is an open item (section 11).
@@ -516,8 +520,9 @@ with the NUCLEO adapter (`CX5DIAG_INTERFACE=can0`, from the repository root).
 
 **Listen-only by default.** On the UNO Q canlinkd keeps the controller listen-only, so the adapter
 never acknowledges or sends on the car's bus while it only sniffs. Every operation that sends runs
-inside `bus.transmitting()`, which switches canlinkd to normal mode for that operation and back to
-listen-only afterwards (if it was listen-only). With other adapters it does nothing.
+inside `bus.transmitting()`, which holds canlinkd's transmit lease (section 10.1). If a diagnostic
+session was raised to extended, it is set back to default in a `finally`, also after an error. With
+other adapters `transmitting()` is an exclusive `flock` between cx5diag processes.
 
 **Data.** The vehicle profile (modules found, their names and notes) is versioned in
 `data/profiles/`; captures go to `data/captures/` and stay out of git. On the board the data lives in
@@ -525,7 +530,8 @@ listen-only afterwards (if it was listen-only). With other adapters it does noth
 
 **Tests.** `cx5diag/tests/run.sh`: decoding and safety tests anywhere; the simulator tests need
 `vcan` and `can-isotp` and run in a private network namespace (`unshare -rn`) with their own `can0`,
-so they touch neither the real interface nor canlinkd. All 21 pass on the UNO Q.
+so they touch neither the real interface nor canlinkd. All 23 pass on the UNO Q; the frame gate has
+its own tests (`unoq/canlinkd/test_txgate.py`).
 
 ## 10. AI agent
 
@@ -544,17 +550,36 @@ return decoded JSON:
 | `module_dtcs`            | UDS DTCs with status bits (falls back to the extended session)  |
 | `module_identification`, `read_did` | identification DIDs F187–F195; any DID (0x22 only reads) |
 | `capture`                | record traffic, return a per-ID summary                         |
-| `clear_dtcs`             | needs `confirm=true`, which the agent may set only after the user agreed |
 
-Safety is enforced in code (`safety.py`, checked in `IsoTp.send()` and before the discovery probe),
-not in the prompt:
+The service allow-list (`cx5diag/safety.py`):
 
 - Allowed: OBD-II modes 01, 02, 03, 05, 06, 07, 09, 0A; UDS 0x10 (default and extended session only),
   0x19, 0x22, 0x3E.
-- Needs confirmation: OBD mode 04 and UDS 0x14 (clear DTCs).
+- Clearing DTCs (OBD mode 04, UDS 0x14): only from the CLI, `cx5diag clear <obd|module> --yes`.
+  The MCP server has **no** clearing tool, so clearing always takes a person running the command;
+  a `confirm` flag the agent could set itself would not be consent.
 - Everything else is refused, in particular 0x11 (reset), 0x27 (security access),
   0x28 (communication control), 0x2E (write), 0x2F (I/O control), 0x31 (routines),
   0x34–0x37 (download/upload), 0x3D, 0x85 and the programming session.
+
+### 10.0 Where the rules are enforced
+
+| Layer | What it enforces | What it covers |
+|-------|------------------|----------------|
+| `cx5diag` (`IsoTp.send()`, discovery) | allow-list, early and with a clear error | cx5diag only |
+| canlinkd frame gate (`txgate.py`, `--tx-policy diag`) | every frame written to `can0`, by any process (cansend, raw sockets): 11-bit IDs 0x700–0x7FF only; ISO-TP single and first frames must pass the same allow-list; consecutive frames only after an accepted first frame; clearing only under a lease taken with `allow_clear` (the CLI's `clear`) | everything on the board |
+| canlinkd transmit lease | normal mode exists only while one client holds the lease: exclusive (others wait or get "busy"), ends when the client's connection closes (also on `kill -9`) or on its timeout, granted only on a healthy bus: error-active, frames received in the last 3 s, no bus errors in the last 5 s, current MCU status. `canlink mode normal` is refused | mode changes |
+| firmware TX guard | normal mode only while the bus is error-active | bit rate or wiring mistakes, a stuck Linux side |
+| firmware host watchdog | listen-only 2 s after canlinkd goes silent | canlinkd crash |
+
+`canlinkd --tx-policy open` turns off the frame gate and allows `canlink mode normal` (bus checks
+still apply), for bench experiments only.
+
+What this does not cover: whoever has a shell on the board can stop canlinkd, start it with
+`--tx-policy open` or reflash the MCU. In development, Claude Code on the PC has such a shell
+through SSH; there the safeguard against deliberate misuse is Claude Code's own permission prompts
+for shell commands, and the layers above protect against mistakes. The standalone agent of phase 3
+gets the `api` functions only, no shell.
 
 ### 10.1 Development: Claude Code on the PC
 
@@ -598,7 +623,7 @@ Scans and captures work offline; the agent only adds interpretation when online.
 | Phase | Content                                                                              | Done when |
 |-------|--------------------------------------------------------------------------------------|-----------|
 | 0     | **Done** 2026-12-21: board discovery, flash, GDB and RTT from the PC over SSH, `vcan`/`can-isotp` via DKMS | flash, GDB and RTT work from scripts; `modprobe vcan` works |
-| 1     | `canlink` firmware (HS-CAN), `canlinkd` + `vcan`, link throughput test. **Bench part done** 2026-12-21: 0 drops up to ~18,400 frames/s at 4 Mbaud, TX in loopback, host watchdog; deployed as services (`can-car-vcan`, user `canlinkd`), recovers from an MCU reset | `candump can0` in the car |
+| 1     | `canlink` firmware (HS-CAN), `canlinkd` + `vcan`, link throughput test. **Bench part done** 2026-12-21: 0 drops up to ~18,400 frames/s at 4 Mbaud, TX in loopback, host watchdog; deployed as services (`can-car-vcan`, user `canlinkd`), recovers from an MCU reset; transmit lease, frame gate and TX guard (firmware 0.2.0); the TX guard itself is untested until a real bus | `candump can0` in the car |
 | 2     | `cx5diag`: OBD2, discovery scan, DTC reading, MCP server; MS-CAN relay. **Software done** 2026-12-21: tested against the simulator on the UNO Q, MCP over SSH works | vehicle profile for the KF with modules on both buses |
 | 3     | Standalone agent loop on the board, web UI for a phone                                | agent produces a diagnosis report from a real scan |
 | 4     | Options: SPI transport, kernel driver, MCP2515 for simultaneous capture, power from the car | as needed |

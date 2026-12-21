@@ -94,7 +94,7 @@ def live_data(pids: list[str], samples: int = 1, interval: float = 0.5,
     samples = max(1, min(samples, 120))
     o = Obd(bus.interface(), ecu)
     rows = []
-    with bus.transmitting():
+    with bus.transmitting(seconds=samples * (interval + len(resolved)) + 30):
         for i in range(samples):
             t0 = time.monotonic()
             row = {"t": round(i * interval, 2)}
@@ -114,7 +114,7 @@ def live_data(pids: list[str], samples: int = 1, interval: float = 0.5,
 
 def scan_modules(start: int = 0x700, end: int = 0x7F7, probe: str = "tester_present") -> dict:
     iface = bus.interface()
-    with bus.transmitting():
+    with bus.transmitting(seconds=(end - start + 1) * 0.1 + 30):
         found = discovery.scan(iface, start, end, probe)
         obd = obd2.find_ecus(iface)
     prof = profile.load()
@@ -160,8 +160,13 @@ def module_dtcs(module: str, status_mask: int = 0xFF) -> dict:
                 if e.nrc not in (0x11, 0x22, 0x7F):
                     raise
                 client.session(0x03)  # some modules answer 0x19 only in the extended session
-                result = client.read_dtcs(status_mask)
-                client.session(0x01)
+                try:
+                    result = client.read_dtcs(status_mask)
+                finally:
+                    try:
+                        client.session(0x01)  # do not leave the module waiting for S3
+                    except uds.UdsError:
+                        pass
     return {"module": label, **result}
 
 
@@ -195,10 +200,14 @@ def capture(seconds: float = 5.0, ids: list[str] | None = None) -> dict:
 
 
 def clear_dtcs(target: str, confirm: bool = False) -> dict:
-    """target 'obd' (OBD mode 04 to every OBD ECU) or a module (UDS 0x14 FFFFFF)."""
+    """target 'obd' (OBD mode 04 to every OBD ECU) or a module (UDS 0x14 FFFFFF).
+
+    Only the CLI calls this (cx5diag clear ... --yes): the MCP server has no
+    such tool, so clearing always takes a person running the command.
+    """
     if not confirm:
-        raise ApiError("clearing DTCs needs confirm=true, after the user agreed to it")
-    with bus.transmitting():
+        raise ApiError("clearing DTCs needs confirmation (--yes)")
+    with bus.transmitting(allow_clear=True):
         if target == "obd":
             iface = bus.interface()
             ecus = obd2.find_ecus(iface)

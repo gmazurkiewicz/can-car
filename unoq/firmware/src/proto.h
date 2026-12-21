@@ -72,6 +72,7 @@
 /* STATUS flags */
 #define STATUS_STARTED   0x01
 #define STATUS_HOST_LOST 0x02 /* watchdog forced listen-only since the last CONFIG */
+#define STATUS_TX_GUARD  0x04 /* bus errors in normal mode forced listen-only since the last CONFIG */
 
 /* TX_DONE result */
 #define TX_OK          0

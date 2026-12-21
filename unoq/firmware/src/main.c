@@ -22,7 +22,7 @@
 LOG_MODULE_REGISTER(canlink, LOG_LEVEL_INF);
 
 #define FW_MAJOR 0
-#define FW_MINOR 1
+#define FW_MINOR 2
 #define FW_PATCH 0
 
 #define STATUS_PERIOD_MS 1000
@@ -322,6 +322,7 @@ int main(void)
 		if (host_seen && now - last_heartbeat > CONFIG_CANLINK_HOST_TIMEOUT_MS) {
 			canif_host_lost(); /* no-op once in listen-only mode */
 		}
+		canif_poll_guard();
 
 		if (canif_status_changed() || now >= next_status) {
 			if (send_status()) {

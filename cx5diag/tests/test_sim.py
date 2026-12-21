@@ -97,6 +97,21 @@ class TestUds(unittest.TestCase):
             with self.assertRaises(safety.SafetyError):
                 ch.send(bytes([0x11, 0x01]))
 
+    def test_mcp_has_no_clear(self):
+        from cx5diag import mcp_server
+        self.assertNotIn("clear_dtcs", [t["name"] for t in mcp_server._tool_list()])
+
+    def test_session_restored_after_failure(self):
+        body = _ecus["sim-body"]
+        body.reject_in_extended = True
+        try:
+            with self.assertRaises(uds.UdsError) as e:
+                api.module_dtcs("0x726")
+            self.assertEqual(e.exception.nrc, 0x22)
+        finally:
+            body.reject_in_extended = False
+        self.assertEqual(body.session, 0x01)
+
     def test_clear_needs_confirm(self):
         with self.assertRaises(api.ApiError):
             api.clear_dtcs("0x726")

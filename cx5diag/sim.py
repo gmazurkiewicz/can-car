@@ -184,6 +184,7 @@ class SimBody(SimEcu):
     def __init__(self):
         super().__init__("sim-body", 0x726, obd=False)
         self.dtcs = [(0x90, 0x01, 0x13, 0x08)]  # B1001-13
+        self.reject_in_extended = False  # tests: NRC 0x22 to 19 02 in the extended session
 
     def uds_dtcs(self):
         return self.dtcs
@@ -191,6 +192,8 @@ class SimBody(SimEcu):
     def uds(self, req):
         if req[0] == 0x19 and self.session != 0x03:
             return _nrc(0x19, 0x7F)
+        if req[0] == 0x19 and self.reject_in_extended:
+            return _nrc(0x19, 0x22)
         return super().uds(req)
 
     def dids(self):

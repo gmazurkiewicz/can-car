@@ -9,6 +9,12 @@ filters and bus status go through a control socket (see the canlink CLI).
 Standard library only, so it runs on the stock Debian image. The vcan
 interface must exist (created by can-car-vcan.service, which needs root);
 the daemon itself only needs read/write access to the serial device.
+
+The controller stays listen-only unless a client holds the transmit lease
+(tx_acquire on the control socket). The lease is exclusive, ends when the
+client's connection closes (also when the client is killed) or times out,
+and is granted only on a healthy bus: error-active, frames received in the
+last seconds, no recent bus errors. Frames from can0 pass txgate.FrameGate.
 """
 
 import argparse
@@ -26,14 +32,22 @@ from canlink_proto import (
     CMD_CONFIG, CMD_FILTERS, CMD_HEARTBEAT, CMD_HELLO, CMD_RESET_STATS, CMD_START,
     CMD_STOP, CMD_TEST_GEN, CMD_TX, FRAME_HDR, HELLO, ID_EFF, ID_RTR, MODE_NAMES, MODES,
     MSG_ACK, MSG_HELLO, MSG_NAK, MSG_RX_BATCH, MSG_STATUS, MSG_TX_DONE, NAK_ERRORS,
-    PROTO_VERSION, STATES, STATUS, STATUS_FIELDS, STATUS_HOST_LOST, STATUS_STARTED, TX_DONE,
-    TX_RESULTS, decode_packet, encode_packet)
+    PROTO_VERSION, STATES, STATUS, STATUS_FIELDS, STATUS_HOST_LOST, STATUS_STARTED,
+    STATUS_TX_GUARD, TX_DONE, TX_RESULTS, decode_packet, encode_packet)
+from txgate import FrameGate
 
 log = logging.getLogger("canlinkd")
 
 CAN_FRAME = struct.Struct("=IB3x8s")
 HEARTBEAT_S = 0.5
 COMMAND_TIMEOUT_S = 1.0
+
+# Transmit lease
+LEASE_MAX_S = 600.0
+WAIT_MAX_S = 120.0
+STATUS_MAX_AGE_S = 3.0  # the MCU sends STATUS at least every second
+TRAFFIC_WINDOW_S = 3.0  # frames must have been received this recently
+QUIET_ERRORS_S = 5.0    # and no bus errors for this long
 
 
 class CommandError(Exception):
@@ -94,7 +108,17 @@ class Daemon:
             ("link_rx_bytes", "link_rx_packets", "link_rx_bad", "frames_to_vcan",
              "vcan_drops", "frames_from_vcan", "tx_not_sent", "tx_ok", "tx_failed",
              "mcu_resets"), 0)
+        self.stats["tx_blocked"] = 0
         self.started_at = time.monotonic()
+
+        self.gate = FrameGate()
+        self.lease: dict | None = None
+        self.lease_lock = asyncio.Lock()
+        self.revoked: dict[object, str] = {}  # connection -> why its lease ended
+        self.status_time = 0.0
+        self.last_rx_change = float("-inf")
+        self.last_bus_error_change = float("-inf")
+        self.last_block_log = 0.0
 
     # ---- serial link -------------------------------------------------------
 
@@ -203,12 +227,24 @@ class Daemon:
     def on_status(self, st: dict):
         old = self.status
         self.status = st
+        now = time.monotonic()
+        self.status_time = now
+        if old is not None:
+            if st["rx_frames"] != old["rx_frames"]:
+                self.last_rx_change = now
+            if st["bus_errors"] != old["bus_errors"]:
+                self.last_bus_error_change = now
+        if st["flags"] & STATUS_TX_GUARD and self.desired["mode"] == "normal":
+            log.error("bus left error-active while transmitting (TEC %d REC %d): MCU dropped "
+                      "to listen-only", st["tec"], st["rec"])
+            self.end_lease("bus errors while transmitting", revoked=True, force_listen=True)
         if old is None or (old["state"], old["flags"], old["mode"]) != (st["state"], st["flags"],
                                                                          st["mode"]):
-            log.info("bus %s, %s, %s%s, TEC %d REC %d", STATES[st["state"]],
+            log.info("bus %s, %s, %s%s%s, TEC %d REC %d", STATES[st["state"]],
                      MODE_NAMES.get(st["mode"], st["mode"]),
                      "started" if st["flags"] & STATUS_STARTED else "stopped",
                      ", host watchdog expired" if st["flags"] & STATUS_HOST_LOST else "",
+                     ", TX guard tripped" if st["flags"] & STATUS_TX_GUARD else "",
                      st["tec"], st["rec"])
         if self.configured.is_set() and self.differs_from_desired(st):
             now = time.monotonic()
@@ -253,6 +289,17 @@ class Daemon:
                 self.stats["tx_not_sent"] += 1
                 continue
             length = min(length, 8)
+            if self.args.tx_policy == "diag":
+                allow_clear = self.lease is not None and self.lease["allow_clear"]
+                reason = self.gate.check(can_id, data[:length], allow_clear)
+                if reason is not None:
+                    self.stats["tx_blocked"] += 1
+                    now = time.monotonic()
+                    if now - self.last_block_log > 1.0:
+                        self.last_block_log = now
+                        log.warning("blocked frame %X#%s: %s", can_id & 0x1FFFFFFF,
+                                    data[:length].hex().upper(), reason)
+                    continue
             self.send(CMD_TX, struct.pack("<BIBB", 0, can_id & (ID_EFF | ID_RTR | 0x1FFFFFFF),
                                           0, length) + data[:length])
 
@@ -290,13 +337,119 @@ class Daemon:
             self.send(CMD_HEARTBEAT)
             await asyncio.sleep(HEARTBEAT_S)
 
+    # ---- transmit lease ------------------------------------------------------------
+
+    def bus_not_ready(self) -> str | None:
+        """Why switching to normal mode would be unsafe now, or None."""
+        st, now = self.status, time.monotonic()
+        if st is None or now - self.status_time > STATUS_MAX_AGE_S:
+            return "no current status from the MCU"
+        if not st["flags"] & STATUS_STARTED:
+            return "the controller is stopped"
+        if st["state"] != 0:
+            return (f"the bus is {STATES[st['state']]} (TEC {st['tec']}, REC {st['rec']}), "
+                    f"not error-active: wrong bit rate or wiring?")
+        if st["bitrate"] != self.desired["bitrate"]:
+            return "the controller's bit rate differs from the configuration"
+        if now - self.last_rx_change > TRAFFIC_WINDOW_S:
+            return (f"no frames received in the last {TRAFFIC_WINDOW_S:.0f} s: bus not "
+                    f"connected, car asleep (ignition on?) or wrong bit rate")
+        if now - self.last_bus_error_change < QUIET_ERRORS_S:
+            return f"bus errors in the last {QUIET_ERRORS_S:.0f} s: wrong bit rate or wiring?"
+        return None
+
+    def end_lease(self, reason: str, revoked: bool, force_listen: bool = False):
+        lease, self.lease = self.lease, None
+        if lease is not None:
+            if revoked:
+                self.revoked[lease["conn"]] = reason
+            log.log(logging.WARNING if revoked else logging.INFO,
+                    "transmit lease of pid %s ended: %s", lease["pid"], reason)
+        if (force_listen or (lease is not None and lease["switched"])) \
+                and self.desired["mode"] == "normal":
+            self.desired["mode"] = "listen"
+            self.schedule_reconfigure()
+
+    async def tx_acquire(self, req: dict, conn) -> dict:
+        timeout = min(float(req.get("timeout", 60)), LEASE_MAX_S)
+        if self.lease is not None and self.lease["conn"] is conn:  # renewal by the holder
+            self.lease["expires"] = time.monotonic() + timeout
+            return {"ok": True, "mode": self.desired["mode"], "renewed": True}
+        deadline = time.monotonic() + min(float(req.get("wait", 0)), WAIT_MAX_S)
+        busy = ValueError("busy: another client is acquiring the transmit lease")
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:  # wait_for() with timeout 0 always times out
+            if self.lease_lock.locked():
+                raise busy
+            await self.lease_lock.acquire()
+        else:
+            try:
+                await asyncio.wait_for(self.lease_lock.acquire(), remaining)
+            except asyncio.TimeoutError:
+                raise busy from None
+        try:
+            while self.lease is not None:
+                if time.monotonic() >= deadline:  # also with wait 0
+                    raise ValueError(f"busy: pid {self.lease['pid']} is transmitting")
+                await asyncio.sleep(0.05)
+            return await self._grant(req, conn, timeout)
+        finally:
+            self.lease_lock.release()
+
+    async def _grant(self, req: dict, conn, timeout: float) -> dict:
+        self.revoked.pop(conn, None)
+        if self.reconfigure_task is not None and not self.reconfigure_task.done():
+            await self.reconfigure_task
+        switched = False
+        if self.desired["mode"] == "listen":
+            reason = self.bus_not_ready()
+            if reason is not None:
+                raise ValueError(f"not transmitting: {reason}")
+            self.desired["mode"] = "normal"
+            switched = True
+            try:
+                await self.push_config()
+            except CommandError:
+                self.desired["mode"] = "listen"
+                self.schedule_reconfigure()
+                raise
+        self.lease = {"conn": conn, "pid": _peer_pid(conn), "switched": switched,
+                      "allow_clear": bool(req.get("allow_clear", False)),
+                      "expires": time.monotonic() + timeout}
+        log.info("transmit lease to pid %s for up to %.0f s (%s%s)", self.lease["pid"], timeout,
+                 self.desired["mode"], ", clearing DTCs allowed" if self.lease["allow_clear"]
+                 else "")
+        return {"ok": True, "mode": self.desired["mode"]}
+
+    async def tx_release(self, conn) -> dict:
+        if self.lease is not None and self.lease["conn"] is conn:
+            self.end_lease("released", revoked=False)
+            if self.reconfigure_task is not None and not self.reconfigure_task.done():
+                await self.reconfigure_task
+            return {"ok": True, "revoked": None}
+        return {"ok": True, "revoked": self.revoked.pop(conn, "no lease")}
+
+    async def supervise(self):
+        """Lease timeouts; the bus leaving error-active ends the lease even before the MCU's
+        own guard reports."""
+        while True:
+            await asyncio.sleep(0.1)
+            lease, st = self.lease, self.status
+            if lease is None:
+                continue
+            if time.monotonic() > lease["expires"]:
+                self.end_lease("lease timed out", revoked=True)
+            elif st is not None and st["mode"] == MODES["normal"] and st["state"] != 0:
+                self.end_lease(f"bus {STATES[st['state']]} while transmitting", revoked=True,
+                               force_listen=True)
+
     # ---- control socket ----------------------------------------------------------
 
     async def handle_control(self, reader, writer):
         try:
             while line := await reader.readline():
                 try:
-                    reply = await self.control(json.loads(line))
+                    reply = await self.control(json.loads(line), writer)
                 except (CommandError, ValueError, KeyError, TypeError) as e:
                     reply = {"ok": False, "error": str(e)}
                 writer.write((json.dumps(reply) + "\n").encode())
@@ -304,11 +457,18 @@ class Daemon:
         except ConnectionError:
             pass
         finally:
+            if self.lease is not None and self.lease["conn"] is writer:
+                self.end_lease("client disconnected", revoked=False)
+            self.revoked.pop(writer, None)
             writer.close()
 
-    async def control(self, req: dict) -> dict:
+    async def control(self, req: dict, conn=None) -> dict:
         cmd = req["cmd"]
         d = self.desired
+        if cmd == "tx_acquire":
+            return await self.tx_acquire(req, conn)
+        if cmd == "tx_release":
+            return await self.tx_release(conn)
         if cmd == "status":
             status = None
             if self.status is not None:
@@ -318,14 +478,28 @@ class Daemon:
                 flags = status.pop("flags")
                 status["started"] = bool(flags & STATUS_STARTED)
                 status["host_lost"] = bool(flags & STATUS_HOST_LOST)
+                status["tx_guard"] = bool(flags & STATUS_TX_GUARD)
+            lease = None
+            if self.lease is not None:
+                lease = {"pid": self.lease["pid"], "allow_clear": self.lease["allow_clear"],
+                         "expires_in_s": round(self.lease["expires"] - time.monotonic(), 1)}
             return {"ok": True, "interface": self.args.interface, "hello": self.hello,
                     "mcu": status, "desired": d, "daemon": self.stats,
+                    "tx": {"policy": self.args.tx_policy, "lease": lease,
+                           "bus_not_ready": self.bus_not_ready()},
                     "link": {"device": self.args.device, "baud": self.args.baud,
                              "flow_control": self.args.flow_control},
                     "uptime_s": round(time.monotonic() - self.started_at, 1)}
         if cmd == "config":
             if "mode" in req and req["mode"] not in MODES:
                 raise ValueError(f"mode must be one of {', '.join(MODES)}")
+            if req.get("mode") == "normal" and d["mode"] != "normal":
+                if self.args.tx_policy == "diag":
+                    raise ValueError("normal mode is granted per operation (tx_acquire); start "
+                                     "canlinkd with --tx-policy open to set it by hand")
+                reason = self.bus_not_ready()
+                if reason is not None:
+                    raise ValueError(f"not transmitting: {reason}")
             for key in ("bitrate", "sample_point", "mode"):
                 if key in req:
                     d[key] = req[key]
@@ -347,10 +521,22 @@ class Daemon:
             return {"ok": True}
         else:
             raise ValueError(f"unknown command {cmd!r}")
+        if self.lease is not None and cmd in ("config", "stop"):
+            self.end_lease(f"{cmd} by hand", revoked=True)
         if self.reconfigure_task is not None and not self.reconfigure_task.done():
             await self.reconfigure_task
         await self.push_config()
         return {"ok": True, "desired": d}
+
+
+def _peer_pid(writer) -> int | None:
+    sock = writer.get_extra_info("socket")
+    try:
+        pid, _uid, _gid = struct.unpack("3i", sock.getsockopt(
+            socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i")))
+        return pid
+    except (OSError, AttributeError):
+        return None
 
 
 async def main():
@@ -363,6 +549,10 @@ async def main():
     parser.add_argument("--sample-point", type=int, default=0, help="permille, 0 = default")
     parser.add_argument("--mode", choices=list(MODES), default="listen",
                         help="initial mode (default: listen, never transmits)")
+    parser.add_argument("--tx-policy", choices=["diag", "open"], default="diag",
+                        help="diag: only diagnostic frames the allow-list accepts, normal mode "
+                             "only under a lease (default); open: no frame filter, normal mode "
+                             "also by hand (bench only)")
     parser.add_argument("--socket", default=os.path.join(
         os.environ.get("XDG_RUNTIME_DIR", "/tmp"), "canlinkd.sock"))
     parser.add_argument("-v", "--verbose", action="store_true")
@@ -381,6 +571,7 @@ async def main():
              args.baud, "on" if args.flow_control else "off", args.interface, args.socket)
 
     asyncio.create_task(daemon.heartbeat())
+    asyncio.create_task(daemon.supervise())
     await daemon.wait_for_mcu()
     async with server:
         await server.serve_forever()
