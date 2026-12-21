@@ -39,6 +39,7 @@ docs/wiring.md               wiring
 docs/uno-q-architecture.md   design draft: Arduino UNO Q version (STM32 + Linux + AI agent)
 docs/reference/uno-q/        UNO Q reference notes (fetch.sh downloads the official PDFs)
 enclosure/                   3D-printable enclosure (OpenSCAD source, STL files)
+enclosure/unoq/              enclosure variant for the UNO Q + SN65HVD230
 unoq/firmware/               UNO Q: canlink firmware (Zephyr, STM32U585: FDCAN <-> UART to Linux)
 unoq/canlinkd/               UNO Q: canlinkd daemon (UART <-> SocketCAN can0) and canlink CLI
 unoq/dkms/ unoq/systemd/     UNO Q: vcan + can-isotp modules, systemd units
