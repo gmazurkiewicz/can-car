@@ -8,7 +8,7 @@ The single implementation behind both the cx5diag CLI and the MCP server
 import os
 import time
 
-from . import bus, capture as cap, discovery, obd2, profile, uds
+from . import bus, capture as cap, discovery, logs, obd2, pids as pidtab, profile, uds
 from .obd2 import Obd
 
 PCM = 0x7E8
@@ -85,31 +85,71 @@ def supported_pids(ecu: int = PCM) -> dict:
     with bus.transmitting():
         pids = Obd(bus.interface(), ecu).supported_pids()
     return {"ecu": f"0x{ecu:03X}", "supported": [f"{p:02X}" for p in pids],
-            "decodable": [obd2.PIDS[p].name for p in pids if p in obd2.PIDS]}
+            "decodable": [pidtab.PIDS[p].name for p in pids if p in pidtab.PIDS],
+            "groups": {g: [pidtab.PIDS[p].name for p in members if p in pids]
+                       for g, members in pidtab.GROUPS.items()}}
 
 
-def live_data(pids: list[str], samples: int = 1, interval: float = 0.5,
+def live_data(items: list[str], samples: int = 1, interval: float = 0.5,
               ecu: int = PCM) -> dict:
-    resolved = [obd2.resolve_pid(p) for p in pids]
-    samples = max(1, min(samples, 120))
-    o = Obd(bus.interface(), ecu)
+    """Sample PIDs (names, hex numbers or @groups such as @o2, @fuel)."""
+    samples = max(1, min(samples, 600))
     rows = []
-    with bus.transmitting(seconds=samples * (interval + len(resolved)) + 30):
+    with bus.transmitting(seconds=samples * (interval + 0.5) + 30), \
+            Obd(bus.interface(), ecu) as o:
+        supported = o.supported_pids() if any(i.startswith("@") for i in items) else []
+        resolved = pidtab.expand(items, supported)
+        t0 = time.monotonic()
         for i in range(samples):
-            t0 = time.monotonic()
-            row = {"t": round(i * interval, 2)}
-            for p in resolved:
-                try:
-                    r = o.read_pid(p)
-                    row[p.name] = r["value"]
-                except obd2.ObdError as e:
-                    row[p.name] = None
-                    row.setdefault("errors", []).append(str(e))
+            start = time.monotonic()
+            values, errors = o.read_pids(resolved)
+            row = {"t": round(start - t0, 2), **values}
+            if errors:
+                row["errors"] = errors
             rows.append(row)
             if i + 1 < samples:
-                time.sleep(max(0.0, interval - (time.monotonic() - t0)))
-    return {"ecu": f"0x{ecu:03X}", "units": {p.name: p.unit for p in resolved},
-            "samples": rows}
+                time.sleep(max(0.0, interval - (time.monotonic() - start)))
+    units = {}
+    for p in resolved:
+        units.update(p.units())
+    return {"ecu": f"0x{ecu:03X}", "units": units, "samples": rows}
+
+
+def freeze_frame(ecu: int = PCM) -> dict:
+    """Values stored with the DTC that triggered the freeze frame (OBD mode 02)."""
+    with bus.transmitting(), Obd(bus.interface(), ecu) as o:
+        return {"ecu": f"0x{ecu:03X}", **o.freeze_frame()}
+
+
+def monitor_tests(ecu: int = PCM, only_failed: bool = False) -> dict:
+    """OBD mode 06: results of the on-board monitor tests (O2 sensors, heaters, catalyst,
+    misfire, EVAP ...) with their limits."""
+    with bus.transmitting(), Obd(bus.interface(), ecu) as o:
+        tests = o.monitor_tests()
+    failed = [t for t in tests if not t["passed"]]
+    return {"ecu": f"0x{ecu:03X}", "tests": failed if only_failed else tests,
+            "count": len(tests), "failed": len(failed)}
+
+
+def record_start(items: list[str], seconds: float = 600, rate: float = 5.0,
+                 note: str = "") -> dict:
+    return logs.start(items, seconds, rate, note)
+
+
+def record_status() -> dict:
+    return logs.status()
+
+
+def record_stop() -> dict:
+    return logs.stop()
+
+
+def list_logs() -> dict:
+    return logs.list_logs()
+
+
+def analyze_log(name: str, columns: list[str] | None = None, points: int = 0) -> dict:
+    return logs.analyze(name, columns, max(0, min(points, 500)))
 
 
 def scan_modules(start: int = 0x700, end: int = 0x7F7, probe: str = "tester_present") -> dict:

@@ -7,6 +7,7 @@ and says nothing about a real CX-5.
 """
 
 import argparse
+import math
 import signal
 import struct
 import threading
@@ -19,6 +20,17 @@ VIN = b"SIMULATEDVIN00001"
 
 def _nrc(sid: int, code: int) -> bytes:
     return bytes([0x7F, sid, code])
+
+
+def _bitmap(base: int, items) -> bytes | None:
+    """Support bitmap for PIDs/MIDs base+1..base+0x20, None if the range is unsupported."""
+    bits = 0
+    for p in list(items) + [q for q in range(0x20, 0x100, 0x20) if any(x > q for x in items)]:
+        if base < p <= base + 0x20:
+            bits |= 1 << (31 - (p - base - 1))
+    if bits == 0 and base != 0:
+        return None
+    return bits.to_bytes(4, "big")
 
 
 class SimEcu:
@@ -37,23 +49,39 @@ class SimEcu:
     def obd_dtcs(self, mode: int) -> list[tuple[int, int]]:
         return []
 
+    def freeze_frame(self) -> dict[int, bytes]:
+        return {}
+
+    def monitor_tests(self) -> dict[int, list[tuple]]:
+        return {}
+
     def obd(self, req: bytes) -> bytes | None:
         mode = req[0]
         if mode == 0x01 and len(req) >= 2:
-            pid = req[1]
             pids = self.pids()
+            if req[1] % 0x20 == 0:
+                bits = _bitmap(req[1], pids)
+                return None if bits is None else bytes([0x41, req[1]]) + bits
+            # Up to six PIDs per request; unsupported ones are left out
+            out = b"".join(bytes([p]) + pids[p] for p in req[1:7] if p in pids)
+            return bytes([0x41]) + out if out else None
+        if mode == 0x02 and len(req) >= 3:
+            frozen = self.freeze_frame()
+            pid = req[1]
             if pid % 0x20 == 0:
-                bits = 0
-                for p in list(pids) + [q for q in range(0x20, 0x100, 0x20) if any(
-                        x > q for x in pids)]:
-                    if pid < p <= pid + 0x20:
-                        bits |= 1 << (31 - (p - pid - 1))
-                if bits == 0 and pid != 0:
-                    return None  # unsupported ranges are not answered
-                return bytes([0x41, pid]) + bits.to_bytes(4, "big")
-            if pid in pids:
-                return bytes([0x41, pid]) + pids[pid]
-            return None
+                bits = _bitmap(pid, frozen)
+                return None if bits is None else bytes([0x42, pid, 0x00]) + bits
+            return bytes([0x42, pid, 0x00]) + frozen[pid] if pid in frozen else None
+        if mode == 0x06 and len(req) >= 2:
+            tests = self.monitor_tests()
+            mid = req[1]
+            if mid % 0x20 == 0:
+                bits = _bitmap(mid, tests)
+                return None if bits is None else bytes([0x46, mid]) + bits
+            if mid not in tests:
+                return None
+            return bytes([0x46]) + b"".join(
+                struct.pack(">BBBHHH", mid, *t) for t in tests[mid])
         if mode in (0x03, 0x07, 0x0A):
             codes = self.obd_dtcs(mode)
             return bytes([mode + 0x40, len(codes)]) + b"".join(bytes(c) for c in codes)
@@ -118,12 +146,37 @@ class SimPcm(SimEcu):
     def pids(self):
         t = time.monotonic() - self.t0
         rpm = int((800 + 50 * (int(t) % 4)) * 4)
+        # Rear switching sensor: slow swing around 0.45 V; front wide-band near lambda 1
+        rear_v = 0.45 + 0.3 * math.sin(2 * math.pi * 0.5 * t)
+        front_l = 1.0 + 0.02 * math.sin(2 * math.pi * 2 * t)
         return {
             0x01: bytes([0x80 | len(self.stored), 0x07, 0x65, 0x04]),
-            0x04: bytes([0x40]), 0x05: bytes([90 + 40]), 0x0C: struct.pack(">H", rpm),
-            0x0D: bytes([0]), 0x0F: bytes([25 + 40]), 0x11: bytes([0x26]),
+            0x03: bytes([0x02, 0x00]),  # closed loop
+            0x04: bytes([0x40]), 0x05: bytes([90 + 40]), 0x06: bytes([130]), 0x07: bytes([138]),
+            0x0B: bytes([35]), 0x0C: struct.pack(">H", rpm), 0x0D: bytes([0]),
+            0x0F: bytes([25 + 40]), 0x10: struct.pack(">H", 310), 0x11: bytes([0x26]),
+            0x13: bytes([0x03]), 0x15: bytes([int(rear_v * 200), 0xFF]),
             0x1F: struct.pack(">H", int(t)), 0x2F: bytes([0x80]), 0x33: bytes([101]),
-            0x42: struct.pack(">H", 14100), 0x46: bytes([18 + 40]),
+            0x34: struct.pack(">HH", int(front_l * 32768), int((128 + 0.05) * 256)),
+            0x3C: struct.pack(">H", (650 + 40) * 10),
+            0x42: struct.pack(">H", 14100), 0x44: struct.pack(">H", 32768),
+            0x46: bytes([18 + 40]),
+        }
+
+    def freeze_frame(self):
+        if not self.stored:
+            return {}
+        return {0x02: bytes([0x04, 0x20]), 0x03: bytes([0x02, 0x00]), 0x04: bytes([0x80]),
+                0x05: bytes([88 + 40]), 0x06: bytes([120]), 0x07: bytes([140]),
+                0x0B: bytes([60]), 0x0C: struct.pack(">H", 2400 * 4), 0x0D: bytes([72])}
+
+    def monitor_tests(self):
+        # (TID, UASID, value, min, max); the catalyst test fails, matching P0420
+        return {
+            0x01: [(0x81, 0x0B, 450, 300, 600)],
+            0x02: [(0x07, 0x0B, 80, 0, 400), (0x08, 0x0B, 820, 600, 0xFFFF)],
+            0x21: [(0x85, 0x24, 80, 0, 64)],
+            0x42: [(0x81, 0x14, 9, 2, 30)],
         }
 
     def obd_dtcs(self, mode):

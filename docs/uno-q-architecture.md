@@ -506,7 +506,10 @@ with the NUCLEO adapter (`CX5DIAG_INTERFACE=can0`, from the repository root).
 |-----------------|----------------------------------------------------------------------------------|
 | `isotp.py`      | ISO-TP channel (8-byte padding); every `send()` passes `safety.check()`          |
 | `safety.py`     | service allow-list (section 10)                                                  |
-| `obd2.py`       | modes 01/03/07/09/0A, supported PIDs, readiness monitors, VIN, calibration IDs, PID decoders, functional ECU discovery |
+| `obd2.py`       | modes 01/02/03/06/07/09/0A: up to six PIDs per request (falls back to one), freeze frame, monitor tests, readiness, VIN, calibration IDs, functional ECU discovery |
+| `pids.py`       | PID table (~65 PIDs) incl. O2 sensors (0x13-0x1B), wide-band lambda (0x24-0x2B, 0x34-0x3B), commanded lambda, fuel system status, catalyst temperatures; groups `@basic @fuel @o2 @catalyst @air` |
+| `mode06.py`     | mode 06 records: monitor and test names, unit scaling (UASID), pass/fail and margin from the raw values |
+| `logger.py`, `logs.py` | background drive recording to `data/logs/*.csv` (renews the lease every 20 s), status, stop, analysis: statistics overall and in closed loop, O2 switching (0.45 V crossings, % rich), downsampled series |
 | `uds.py`        | small UDS client: sessions, 0x22, 0x19 02, 0x14; NRC 0x78 (pending) and 0x21 (busy) |
 | `dtc.py`        | J2012 code format, ISO 14229 status bits; no description tables yet              |
 | `discovery.py`  | TesterPresent probe over 0x700–0x7F7 on a raw socket, answers on any ID          |
@@ -514,9 +517,9 @@ with the NUCLEO adapter (`CX5DIAG_INTERFACE=can0`, from the repository root).
 | `bus.py`        | bus health from canlinkd or `ip -details link`; `transmitting()` (below)          |
 | `profile.py`    | vehicle profile in `$CX5DIAG_DATA/profiles/` (default `data/`)                   |
 | `api.py`        | the operations, returning JSON-ready dicts; the only thing the CLI and MCP call  |
-| `__main__.py`   | CLI: `python3 -m cx5diag <command>`; commands health, info, status, dtc, pids, live, scan, modules, name, mdtc, ident, did, capture, clear |
+| `__main__.py`   | CLI: `python3 -m cx5diag <command>`; commands health, info, status, dtc, pids, live, freeze, tests, record, record-status, record-stop, logs, analyze, scan, modules, name, mdtc, ident, did, capture, clear |
 | `mcp_server.py` | MCP server (stdio), section 10                                                   |
-| `sim.py`        | simulated car: OBD PCM and TCM, UDS-only modules with NRC 0x78 and extended-session behaviour |
+| `sim.py`        | simulated car: OBD PCM (O2 sensors, freeze frame, mode 06 with a failing catalyst test, multi-PID answers) and TCM, UDS-only modules with NRC 0x78 and extended-session behaviour |
 
 **Listen-only by default.** On the UNO Q canlinkd keeps the controller listen-only, so the adapter
 never acknowledges or sends on the car's bus while it only sniffs. Every operation that sends runs
@@ -525,12 +528,12 @@ session was raised to extended, it is set back to default in a `finally`, also a
 other adapters `transmitting()` is an exclusive `flock` between cx5diag processes.
 
 **Data.** The vehicle profile (modules found, their names and notes) is versioned in
-`data/profiles/`; captures go to `data/captures/` and stay out of git. On the board the data lives in
+`data/profiles/`; captures (`data/captures/`) and drive logs (`data/logs/`) stay out of git. On the board the data lives in
 `~/can-car/data`, which deployments never touch; `scripts/unoq-pull.sh` brings it into the repository.
 
 **Tests.** `cx5diag/tests/run.sh`: decoding and safety tests anywhere; the simulator tests need
 `vcan` and `can-isotp` and run in a private network namespace (`unshare -rn`) with their own `can0`,
-so they touch neither the real interface nor canlinkd. All 23 pass on the UNO Q; the frame gate has
+so they touch neither the real interface nor canlinkd. All 33 pass on the UNO Q; the frame gate has
 its own tests (`unoq/canlinkd/test_txgate.py`).
 
 ## 10. AI agent
@@ -544,7 +547,11 @@ return decoded JSON:
 | `vehicle_info`           | VIN, calibration IDs, ECUs answering OBD                        |
 | `obd_status`             | MIL, DTC count, readiness monitors                              |
 | `obd_dtcs`               | stored, pending and permanent DTCs of every OBD ECU             |
-| `supported_pids`, `live_data` | supported PIDs; sampled PIDs with units                    |
+| `supported_pids`, `live_data` | supported PIDs and groups; sampled PIDs or groups with units |
+| `freeze_frame`           | DTC that stored the freeze frame, conditions at that moment     |
+| `monitor_tests`          | mode 06 results with limits and margins (O2, heaters, catalyst, misfire, EVAP) |
+| `record_start`, `record_status`, `record_stop` | background drive recording           |
+| `list_logs`, `analyze_log` | recorded drives; statistics and O2 switching analysis       |
 | `scan_modules`           | discovery; updates the vehicle profile                          |
 | `modules`, `name_module` | the profile; name a module once identified                      |
 | `module_dtcs`            | UDS DTCs with status bits (falls back to the extended session)  |
@@ -581,6 +588,19 @@ through SSH; there the safeguard against deliberate misuse is Claude Code's own 
 for shell commands, and the layers above protect against mistakes. The standalone agent of phase 3
 gets the `api` functions only, no shell.
 
+### 10.0a Engine data for fault finding (2.0 SkyActiv-G)
+
+Inline four, bank 1 only: sensor 1 is the wide-band A/F sensor before the catalyst
+(`lambda_b1s1`, PID 0x34 or 0x24), sensor 2 the switching O2 sensor after it (`o2_b1s2`, PID 0x15).
+For a "sensor 2" fault the sequence is: DTCs, `freeze_frame`, `monitor_tests` (sensor response,
+heater, catalyst efficiency, with margins), `live_data @o2` warm at idle and about 2500 rpm, then a
+recorded drive analyzed for switching activity and fuel trims in closed loop.
+
+Not available, by design: calibration maps (fuel and ignition tables) need memory reads (0x23) and
+security access (0x27), both refused; diagnosis needs what the ECU commands and corrects (commanded
+lambda, fuel trims), not its tables. Mazda-specific values such as injector pulse width are UDS
+DIDs of the PCM; a read-only DID scan to find and identify them is an open item (section 11).
+
 ### 10.1 Development: Claude Code on the PC
 
 The repository on the PC is the source of truth; the UNO Q only receives deployments. There is no
@@ -607,6 +627,8 @@ Scans and captures work offline; the agent only adds interpretation when online.
 
 ## 11. Open items
 
+- **PCM DID scan:** read-only sweep of UDS 0x22 DIDs on the PCM to find Mazda-specific values
+  (injector pulse width, VVT angles, knock), identified by correlating them with known PIDs.
 - **First test on a real bus:** transceiver on D4/D5, listen-only on the car's HS-CAN, then
   normal mode with an OBD2 request.
 - **Capture with MCU timestamps:** `vcan` frames carry the kernel's arrival time. Options: a

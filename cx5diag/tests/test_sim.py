@@ -8,9 +8,10 @@ private network namespace with its own can0 (no root needed).
 import os
 import tempfile
 import threading
+import time
 import unittest
 
-from cx5diag import api, safety, sim, uds
+from cx5diag import api, obd2, pids, safety, sim, uds
 from cx5diag.isotp import IsoTp
 
 IFACE = os.environ.setdefault("CX5DIAG_INTERFACE", "can0")
@@ -53,6 +54,42 @@ class TestObd(unittest.TestCase):
         self.assertEqual(r["samples"][0]["coolant_temp"], 90)
         self.assertEqual(r["samples"][0]["module_voltage"], 14.1)
         self.assertGreaterEqual(r["samples"][0]["rpm"], 800)
+
+    def test_live_o2_group(self):
+        r = api.live_data(["@o2"], samples=3, interval=0.1)
+        row = r["samples"][-1]
+        self.assertIn("o2_b1s2.voltage", row)
+        self.assertAlmostEqual(row["lambda_b1s1.lambda"], 1.0, delta=0.03)
+        self.assertEqual(row["fuel_system"], "closed loop")
+        self.assertEqual(r["units"]["o2_b1s2.voltage"], "V")
+        self.assertNotIn("errors", row)
+
+    def test_multi_pid_requests(self):
+        chosen = [pids.resolve(n) for n in ("rpm", "coolant_temp", "o2_b1s2", "maf",
+                                            "lambda_b1s1", "commanded_lambda", "fuel_level",
+                                            "oil_temp")]  # oil_temp is not supported
+        with obd2.Obd(IFACE) as o:
+            values, errors = o.read_pids(chosen)
+            self.assertTrue(o.multi)
+        self.assertEqual(values["coolant_temp"], 90)
+        self.assertEqual(values["commanded_lambda"], 1.0)
+        self.assertIsNone(values["oil_temp"])
+        self.assertEqual(len(errors), 1)
+
+    def test_freeze_frame(self):
+        r = api.freeze_frame()
+        self.assertEqual(r["dtc"], "P0420")
+        self.assertEqual(r["values"]["coolant_temp"], 88)
+        self.assertEqual(r["values"]["rpm"], 2400)
+        self.assertEqual(r["values"]["fuel_system"], "closed loop")
+
+    def test_monitor_tests(self):
+        r = api.monitor_tests()
+        self.assertEqual((r["count"], r["failed"]), (5, 1))
+        failed = api.monitor_tests(only_failed=True)["tests"][0]
+        self.assertEqual(failed["monitor"], "catalyst bank 1")
+        names = {(t["monitor"], t["test"]) for t in r["tests"]}
+        self.assertIn(("O2 sensor bank 1 sensor 2", "minimum voltage in test cycle"), names)
 
     def test_dtcs(self):
         r = api.obd_dtcs()["ecus"]["0x7E8"]
@@ -122,6 +159,33 @@ class TestUds(unittest.TestCase):
             self.assertEqual(api.module_dtcs("0x726")["dtcs"], [])
         finally:
             body.dtcs = saved
+
+
+class TestRecording(unittest.TestCase):
+    def test_record_and_analyze(self):
+        st = api.record_start(["@o2", "rpm"], seconds=4, rate=10, note="sim")
+        self.assertEqual(st["state"], "recording", st)
+        with self.assertRaises(Exception):
+            api.record_start(["rpm"], seconds=5)  # one recording at a time
+        for _ in range(100):
+            time.sleep(0.1)
+            st = api.record_status()
+            if st["state"] != "recording":
+                break
+        self.assertEqual(st["state"], "finished", st)
+        self.assertGreater(st["rows"], 25)
+        r = api.analyze_log(st["file"])
+        sw = r["columns"]["o2_b1s2.voltage"]["switching"]
+        self.assertGreaterEqual(sw["crossings"], 2)  # 0.5 Hz swing over ~4 s
+        self.assertEqual(r["closed_loop_pct"], 100.0)
+        self.assertIn(st["file"], [x["file"] for x in api.list_logs()["logs"]])
+
+    def test_stop(self):
+        api.record_start(["rpm"], seconds=60, rate=5)
+        time.sleep(1)
+        st = api.record_stop()
+        self.assertEqual(st["state"], "stopped")
+        self.assertGreater(st["rows"], 2)
 
 
 class TestCapture(unittest.TestCase):

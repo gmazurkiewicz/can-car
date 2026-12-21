@@ -16,7 +16,7 @@ import json
 import sys
 import traceback
 
-from . import __version__, api, obd2, safety, uds
+from . import __version__, api, logs, obd2, pids, safety, uds
 from .isotp import IsoTpError
 
 PROTOCOL_VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
@@ -28,6 +28,10 @@ anything else makes sense. vehicle_info and obd_dtcs need the ignition on.
 Modules are addressed by request ID ('0x7E0') or by a name stored with name_module.
 The profile keeps what was learned about the car between sessions: after scan_modules,
 identify modules (module_identification, read_did) and name them.
+Engine: 2.0 SkyActiv-G, inline four, so bank 1 only: sensor 1 is the wide-band A/F sensor before
+the catalyst (lambda_b1s1), sensor 2 the switching O2 sensor after it (o2_b1s2). For a sensor or
+catalyst fault: obd_dtcs, freeze_frame, monitor_tests, then live_data @o2 warm at idle and
+2500 rpm, then a recording (record_start @o2) of a drive, analyze_log.
 Before the first request, bus_health must report ready_to_transmit; otherwise say why
 (not_ready_because) and do not retry blindly. Only reading is possible. These tools cannot
 clear DTCs: if clearing makes sense, record the DTCs and freeze frames first, then give the user
@@ -49,14 +53,49 @@ TOOLS = [
      {}, [], lambda a: api.obd_dtcs(), _RO),
     ("supported_pids", "OBD-II mode 01 PIDs the engine ECU supports, and which have decoders.",
      {}, [], lambda a: api.supported_pids(), _RO),
-    ("live_data", "Sample OBD-II PIDs. Names: " + ", ".join(obd2.PID_BY_NAME) +
-     "; or hex PID numbers.",
-     {"pids": {**_STR_LIST, "description": "PID names or hex numbers"},
-      "samples": {"type": "integer", "minimum": 1, "maximum": 120, "default": 1},
-      "interval": {"type": "number", "minimum": 0.1, "default": 0.5,
+    ("live_data", "Sample OBD-II PIDs from the engine ECU, several per request. Items: PID "
+     "names (" + ", ".join(pids.PID_BY_NAME) + "), hex PID numbers, or groups " +
+     ", ".join("@" + g for g in pids.GROUPS) + " (only PIDs the ECU supports). Multi-value "
+     "PIDs give name.field, e.g. o2_b1s2.voltage. For more than a minute use record_start.",
+     {"pids": {**_STR_LIST, "description": "names, hex numbers or @groups"},
+      "samples": {"type": "integer", "minimum": 1, "maximum": 600, "default": 1},
+      "interval": {"type": "number", "minimum": 0.05, "default": 0.5,
                    "description": "seconds between samples"}},
      ["pids"], lambda a: api.live_data(a["pids"], a.get("samples", 1), a.get("interval", 0.5)),
      _RO),
+    ("freeze_frame", "OBD mode 02: the DTC that stored the freeze frame and the engine "
+     "conditions at that moment (load, rpm, temperatures, fuel trims, loop status).",
+     {}, [], lambda a: api.freeze_frame(), _RO),
+    ("monitor_tests", "OBD mode 06: on-board monitor test results with limits: O2 sensor "
+     "response and voltages, O2 heaters, catalyst efficiency, misfire, EVAP. passed and "
+     "margin_pct show how close each test is to its limit. Tests from 0x80 are Mazda-specific.",
+     {"only_failed": {"type": "boolean", "default": False}},
+     [], lambda a: api.monitor_tests(only_failed=a.get("only_failed", False)), _RO),
+    ("record_start", "Start recording PIDs to a CSV file in the background (e.g. during a "
+     "test drive). Holds the transmit lease: other tools that send requests wait until it "
+     "ends; bus_health and capture still work.",
+     {"pids": {**_STR_LIST, "description": "names, hex numbers or @groups, e.g. ['@o2']"},
+      "seconds": {"type": "number", "minimum": 5, "maximum": 7200, "default": 600},
+      "rate": {"type": "number", "minimum": 0.2, "maximum": 50, "default": 5,
+               "description": "samples per second"},
+      "note": {"type": "string", "description": "conditions, e.g. 'warm, city driving'"}},
+     ["pids"], lambda a: api.record_start(a["pids"], a.get("seconds", 600), a.get("rate", 5),
+                                         a.get("note", "")),
+     {"readOnlyHint": False, "destructiveHint": False, "openWorldHint": True}),
+    ("record_status", "State of the current or last recording, with its latest values.",
+     {}, [], lambda a: api.record_status(), {"readOnlyHint": True}),
+    ("record_stop", "Stop the running recording.",
+     {}, [], lambda a: api.record_stop(), {"readOnlyHint": False, "destructiveHint": False}),
+    ("list_logs", "Recorded drive logs.", {}, [], lambda a: api.list_logs(),
+     {"readOnlyHint": True}),
+    ("analyze_log", "Statistics of a drive log per column (all rows and closed loop only), "
+     "switching activity of narrow-band O2 sensors (crossings of 0.45 V, % rich), and "
+     "optionally a downsampled series of chosen columns.",
+     {"file": {"type": "string"}, "columns": {**_STR_LIST},
+      "points": {"type": "integer", "minimum": 0, "maximum": 500, "default": 0,
+                 "description": "points of downsampled series to return (0: none)"}},
+     ["file"], lambda a: api.analyze_log(a["file"], a.get("columns"), a.get("points", 0)),
+     {"readOnlyHint": True}),
     ("scan_modules", "Find diagnostic modules by probing 11-bit request IDs with "
      "TesterPresent; stores them in the vehicle profile. Takes ~15 s for the full range.",
      {"start": {"type": "string", "default": "0x700"}, "end": {"type": "string",
@@ -87,6 +126,7 @@ TOOLS = [
 ]
 _BY_NAME = {t[0]: t for t in TOOLS}
 _EXPECTED = (api.ApiError, obd2.ObdError, uds.UdsError, safety.SafetyError, IsoTpError,
+             pids.PidError, logs.LogError,
              RuntimeError, ValueError, KeyError, OSError)
 
 

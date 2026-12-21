@@ -5,7 +5,7 @@ import argparse
 import json
 import sys
 
-from . import api, obd2, safety, uds
+from . import api, logs, obd2, pids, safety, uds
 from .isotp import IsoTpError
 
 
@@ -17,7 +17,22 @@ def main(argv=None):
     sub.add_parser("status", help="MIL, DTC count, readiness monitors")
     sub.add_parser("dtc", help="OBD DTCs (stored, pending, permanent) of all OBD ECUs")
     sub.add_parser("pids", help="PIDs supported by the PCM")
-    lv = sub.add_parser("live", help="live data, e.g. live rpm speed coolant_temp")
+    sub.add_parser("freeze", help="freeze frame (OBD mode 02)")
+    mt = sub.add_parser("tests", help="monitor test results (OBD mode 06)")
+    mt.add_argument("--failed", action="store_true", help="only failed tests")
+    rs = sub.add_parser("record", help="record PIDs in the background, e.g. record @o2 -s 900")
+    rs.add_argument("pids", nargs="+")
+    rs.add_argument("-s", "--seconds", type=float, default=600)
+    rs.add_argument("-r", "--rate", type=float, default=5)
+    rs.add_argument("--note", default="")
+    sub.add_parser("record-status", help="state of the current recording")
+    sub.add_parser("record-stop", help="stop the current recording")
+    sub.add_parser("logs", help="list drive logs")
+    an = sub.add_parser("analyze", help="analyze a drive log")
+    an.add_argument("file")
+    an.add_argument("columns", nargs="*")
+    an.add_argument("--points", type=int, default=0)
+    lv = sub.add_parser("live", help="live data, e.g. live rpm coolant_temp @o2")
     lv.add_argument("pids", nargs="+")
     lv.add_argument("-n", "--samples", type=int, default=1)
     lv.add_argument("-i", "--interval", type=float, default=0.5)
@@ -54,6 +69,13 @@ def main(argv=None):
         "dtc": lambda: api.obd_dtcs(),
         "pids": lambda: api.supported_pids(),
         "live": lambda: api.live_data(a.pids, a.samples, a.interval),
+        "freeze": lambda: api.freeze_frame(),
+        "tests": lambda: api.monitor_tests(only_failed=a.failed),
+        "record": lambda: api.record_start(a.pids, a.seconds, a.rate, a.note),
+        "record-status": lambda: api.record_status(),
+        "record-stop": lambda: api.record_stop(),
+        "logs": lambda: api.list_logs(),
+        "analyze": lambda: api.analyze_log(a.file, a.columns or None, a.points),
         "scan": lambda: api.scan_modules(a.start, a.end, a.probe),
         "modules": lambda: api.modules(),
         "name": lambda: api.name_module(a.module, a.name, a.notes),
@@ -66,6 +88,7 @@ def main(argv=None):
     try:
         result = calls[a.cmd]()
     except (api.ApiError, obd2.ObdError, uds.UdsError, safety.SafetyError, IsoTpError,
+            pids.PidError, logs.LogError,
             RuntimeError, ValueError, OSError) as e:
         print(json.dumps({"error": str(e)}), file=sys.stderr)
         return 1

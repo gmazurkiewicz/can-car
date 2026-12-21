@@ -13,6 +13,7 @@ import json
 import os
 import socket
 import subprocess
+import time
 
 
 def interface() -> str:
@@ -73,6 +74,11 @@ class _Lease:
             raise RuntimeError("canlinkd closed the connection")
         return json.loads(line)
 
+    def renew(self, seconds: float) -> None:
+        reply = self._call({"cmd": "tx_acquire", "timeout": seconds})
+        if not reply.get("ok"):
+            raise BusNotReady(f"canlinkd: {reply.get('error')}")
+
     def release(self) -> str | None:
         """Why canlinkd ended the lease early (bus errors, timeout), or None."""
         try:
@@ -97,17 +103,27 @@ def transmitting(seconds: float = 60.0, allow_clear: bool = False, wait: float =
     UNO Q: a lease from canlinkd, which switches to normal mode only on a
     healthy bus and filters every frame; waits up to `wait` seconds for another
     process's lease. Other adapters: an exclusive lock between cx5diag processes.
+    Yields the lease (None without canlinkd); long operations renew() it.
     """
     path = canlinkd_socket()
     if path is None:
         lockdir = os.environ.get("XDG_RUNTIME_DIR", "/tmp")
         with open(os.path.join(lockdir, f"cx5diag-{interface()}.lock"), "w") as f:
-            fcntl.flock(f, fcntl.LOCK_EX)
-            yield
+            deadline = time.monotonic() + wait
+            while True:
+                try:
+                    fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    if time.monotonic() >= deadline:
+                        raise BusNotReady("busy: another cx5diag process is transmitting") \
+                            from None
+                    time.sleep(0.05)
+            yield None
         return
     lease = _Lease(path, seconds, allow_clear, wait)
     try:
-        yield
+        yield lease
     except BaseException:
         lease.close()
         raise
