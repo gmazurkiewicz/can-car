@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "cx5diag": {
+      "command": "ssh",
+      "args": ["-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "unoq", "can-car/bin/cx5diag-mcp"]
+    }
+  }
+}
