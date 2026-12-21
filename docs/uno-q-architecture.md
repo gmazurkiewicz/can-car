@@ -618,6 +618,33 @@ diagnostics are not written ad hoc in the car.
 
 In the car the laptop and the UNO Q share a network (phone hotspot or the laptop's Wi-Fi).
 
+### 10.1a Claude Code on the board
+
+`scripts/unoq-deploy.sh` also installs, from `unoq/claude/`:
+
+- `~/can-car/CLAUDE.md`: the car, the tools, the rules (no clearing, no raw frames, no touching
+  canlinkd or the MCU, no edits of deployed code) and a diagnosis approach. It also states that
+  the Arduino App Lab guide does not apply: that guide suggests starting apps or uploading
+  sketches, which would overwrite the canlink firmware.
+- `~/can-car/.mcp.json`: the cx5diag MCP server, started locally (no SSH).
+- `~/can-car/.claude/settings.json`: allows the cx5diag CLI and MCP tools, `canlink status`,
+  `candump` and the canlinkd journal without asking; denies `cx5diag clear`, can-utils senders,
+  `canlink mode/bitrate/stop/filters`, stopping or restarting user services, `kill`, `sudo`,
+  `gpioset`, OpenOCD, `arduino-debug`, `arduino-app-cli`, and edits of the deployed files.
+  `.claude/settings.local.json` stays the user's own.
+
+The Arduino image links its agent guide (`/etc/arduino-app-cli/AGENTS.md`) as the global
+`~/.claude/CLAUDE.md`, so it would load in every session. On this board (one-time, by hand) the
+link was moved to `~/ArduinoApps/CLAUDE.md`, where it still applies to App Lab work and follows
+package updates, and `~/.claude/CLAUDE.md` is now a short regular file pointing to both. It has to
+stay a regular file: the package's postinst recreates the link on upgrade only when nothing exists
+at that path.
+
+First run: `cd ~/can-car && ~/.local/bin/claude`, accept the folder trust dialog (until then the
+allow rules are ignored) and approve the `cx5diag` MCP server. Both are the user's decisions; the
+project cannot approve itself. Prefix rules guard against mistakes, not against deliberate
+workarounds; the frame gate and transmit lease in canlinkd are what holds regardless.
+
 ### 10.2 Later: standalone (phase 3)
 
 An agent loop on the board (Anthropic API, tool use, the same `api` functions, no shell access) with
@@ -658,6 +685,7 @@ unoq/canlinkd/      Linux daemon, canlink CLI, linktest.py, devtest.sh
 unoq/systemd/       unoq-mcu-boot, can-car-vcan (system), canlinkd (user)
 unoq/dkms/          out-of-tree vcan + can-isotp (DKMS)
 unoq/bin/           cx5diag and cx5diag-mcp wrappers (deployed to ~/can-car/bin)
+unoq/claude/        CLAUDE.md, .mcp.json and permissions for Claude Code on the board
 cx5diag/            diagnostics package, CLI, MCP server, simulator, tests
 data/profiles/      vehicle profiles (versioned); data/captures/ is gitignored
 scripts/unoq-*.sh   flash, RTT, deploy, pull data over SSH

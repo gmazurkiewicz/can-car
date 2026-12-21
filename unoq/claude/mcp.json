@@ -1,0 +1,7 @@
+{
+  "mcpServers": {
+    "cx5diag": {
+      "command": "/home/arduino/can-car/bin/cx5diag-mcp"
+    }
+  }
+}

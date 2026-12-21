@@ -33,7 +33,7 @@ scripts/can-up.sh            configure can0/can1 on Linux
 scripts/can-status.sh        live bus state and error counters
 scripts/unoq-flash.sh        UNO Q: flash a Zephyr ELF over SSH with the board's own OpenOCD
 scripts/unoq-rtt.sh          UNO Q: read firmware logs over RTT through the board's OpenOCD
-scripts/unoq-deploy.sh       UNO Q: deploy canlinkd and cx5diag, restart canlinkd
+scripts/unoq-deploy.sh       UNO Q: deploy canlinkd, cx5diag and Claude Code project files, restart canlinkd
 scripts/unoq-pull.sh         UNO Q: bring the vehicle profile and captures into data/
 docs/wiring.md               wiring
 docs/uno-q-architecture.md   design draft: Arduino UNO Q version (STM32 + Linux + AI agent)
