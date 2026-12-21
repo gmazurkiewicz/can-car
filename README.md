@@ -43,6 +43,7 @@ enclosure/unoq/              enclosure variant for the UNO Q + SN65HVD230
 unoq/firmware/               UNO Q: canlink firmware (Zephyr, STM32U585: FDCAN <-> UART to Linux)
 unoq/canlinkd/               UNO Q: canlinkd daemon (UART <-> SocketCAN can0) and canlink CLI
 unoq/dkms/ unoq/systemd/     UNO Q: vcan + can-isotp modules, systemd units
+unoq/bin/ unoq/claude/       UNO Q: cx5diag wrappers, Claude Code project files (CLAUDE.md, MCP, permissions)
 cx5diag/                     Diagnostics (OBD-II, UDS, scan, capture), CLI and MCP server; stdlib only
 ```
 
@@ -168,6 +169,115 @@ cansniffer -c can0                            # changing IDs at a glance
 
 - Remove the 120 Ω termination resistors from both modules (see [docs/wiring.md](docs/wiring.md)).
 - Test transmitting (`--tx`) with the car parked. A wrong bitrate floods the bus with error frames.
+
+## Arduino UNO Q version
+
+A second hardware variant: the UNO Q's STM32U585 runs the `canlink` firmware (FDCAN, one channel,
+HS-CAN) and talks to the board's Linux over UART; Linux runs `canlinkd` (SocketCAN `can0`) and the
+diagnostics (`cx5diag`, CLI and MCP server for an AI agent). Design and rationale:
+[docs/uno-q-architecture.md](docs/uno-q-architecture.md).
+
+Everything is done **from the PC**: the scripts reach the board over SSH (host alias `unoq` in
+`~/.ssh/config`, key login as `arduino`). The repository on the PC is the source of truth; the
+board only receives deployments, there is no checkout on it.
+
+### 1. Once on the PC
+
+The same west workspace as for the NUCLEO (see *Workspace setup*): one Zephyr for both firmwares.
+
+### 2. Once on the board (needs sudo, so you run these)
+
+```bash
+# From the PC: copy what the board needs for the setup
+rsync -a --delete can-car/unoq/dkms/can-car-modules/ unoq:/tmp/can-car-modules/
+scp can-car/unoq/systemd/unoq-mcu-boot.service can-car/unoq/systemd/can-car-vcan.service unoq:/tmp/
+```
+
+Then on the board (`ssh unoq`):
+
+```bash
+sudo apt install can-utils dkms build-essential linux-headers-$(uname -r)
+# vcan and can-isotp, which the board's kernel lacks (unoq/dkms/README.md)
+sudo cp -r /tmp/can-car-modules /usr/src/can-car-modules-7.2.11
+sudo dkms install can-car-modules/7.2.11
+# hand the MCU's UART over from Arduino's router to canlinkd
+sudo systemctl disable --now arduino-router.service arduino-router-serial.service arduino-router-serial.path
+sudo systemctl mask arduino-router.service
+# boot the MCU from flash, and create can0
+sudo cp /tmp/unoq-mcu-boot.service /tmp/can-car-vcan.service /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now unoq-mcu-boot.service can-car-vcan.service
+# let the canlinkd user service run without a login
+sudo loginctl enable-linger arduino
+```
+
+After a kernel update, install the new `linux-headers-$(uname -r)`; DKMS rebuilds the modules.
+
+### 3. Firmware: build on the PC, flash from the PC
+
+Run from the workspace directory (`can-car-ws/`). The release build is the one to use; the debug
+build only adds logs over RTT.
+
+```bash
+west build -p always -b arduino_uno_q -d build/unoq-canlink can-car/unoq/firmware
+can-car/scripts/unoq-flash.sh build/unoq-canlink/zephyr/zephyr.elf
+```
+
+`unoq-flash.sh` copies the ELF to the board and runs the board's own OpenOCD there (SWD through
+the board's GPIOs, no probe and no sudo needed); it ends with "flashed and verified". Nothing has
+to be done on the board by hand.
+
+For logs instead:
+
+```bash
+west build -p always -b arduino_uno_q -d build/unoq-canlink-debug can-car/unoq/firmware -- -DEXTRA_CONF_FILE=debug.conf
+can-car/scripts/unoq-flash.sh build/unoq-canlink-debug/zephyr/zephyr.elf
+can-car/scripts/unoq-rtt.sh build/unoq-canlink-debug/zephyr/zephyr.elf    # Ctrl+C to stop
+```
+
+### 4. Linux software: deploy from the PC
+
+```bash
+can-car/scripts/unoq-deploy.sh
+```
+
+Copies `canlinkd`, `cx5diag`, the `bin/` wrappers and the Claude Code project files into
+`~/can-car` on the board, installs and restarts the `canlinkd` user service and prints
+`canlink status`. Expected on the bench: `firmware 0.2.0`, `bus error-active, listen, started`, and
+"bus not ready: no frames received" (there is no car). `~/can-car/data` (vehicle profile, drive
+logs) is never overwritten; `can-car/scripts/unoq-pull.sh` brings it back into the repository.
+
+### 5. Check on the bench
+
+```bash
+ssh unoq '~/can-car/cx5diag/tests/run.sh'                                # 33 tests, simulated car
+ssh unoq '~/can-car/canlinkd/linktest.py --rate 5000 --seconds 5'        # MCU -> Linux link
+```
+
+Both leave the real bus alone: the tests run against a simulated car in a private network
+namespace, and the link test uses the firmware's test generator.
+
+### 6. In the car
+
+Transceiver on D4 (TX) and D5 (RX), 3.3 V, ground to OBD pin 5, 120 Ω terminator removed; HS-CAN
+on OBD pins 6/14; ignition on. Then on the board:
+
+```bash
+cd ~/can-car && ~/.local/bin/claude
+```
+
+The first time, accept the folder trust dialog and approve the `cx5diag` MCP server; the rules and
+the car's context are in `~/can-car/CLAUDE.md`. Without Claude, the same operations are
+`~/can-car/bin/cx5diag <command>` (`-h` for the list).
+
+### What to repeat after a change
+
+| Changed | Run |
+|---------|-----|
+| `unoq/firmware/` | step 3 (build, flash) |
+| `cx5diag/`, `unoq/canlinkd/`, `unoq/bin/`, `unoq/claude/` | step 4 (deploy) |
+| `unoq/systemd/*` system units, `unoq/dkms/` | the matching part of step 2 |
+| kernel on the board | `sudo apt install linux-headers-$(uname -r)` |
 
 ## License
 
