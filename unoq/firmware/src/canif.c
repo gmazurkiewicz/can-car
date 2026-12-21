@@ -53,9 +53,13 @@ static struct {
 	uint32_t gen_frames;
 } stats;
 
-/* The controller's statistics cannot be reset: report differences to these */
-static uint32_t overrun_base;
-static uint32_t bus_err_base;
+/*
+ * The controller's statistics restart from zero on every can_start() (the
+ * MCAN driver calls CAN_STATS_RESET) and cannot be reset on request, so they
+ * are accumulated here: *_last is the raw value already counted.
+ */
+static uint32_t overrun_last, overrun_acc;
+static uint32_t bus_err_last, bus_err_acc;
 
 /* Test generator */
 static struct k_timer gen_timer;
@@ -252,6 +256,37 @@ static can_mode_t zephyr_mode(uint8_t m)
 	}
 }
 
+static uint32_t bus_errors_total(void)
+{
+	return can_stats_get_bit_errors(can_dev) + can_stats_get_stuff_errors(can_dev) +
+	       can_stats_get_crc_errors(can_dev) + can_stats_get_form_errors(can_dev) +
+	       can_stats_get_ack_errors(can_dev);
+}
+
+static void fold(uint32_t raw, uint32_t *last, uint32_t *acc)
+{
+	/* A raw value below the last one means the driver reset its statistics */
+	*acc += raw >= *last ? raw - *last : raw;
+	*last = raw;
+}
+
+static void fold_controller_stats(void)
+{
+	fold(can_stats_get_rx_overruns(can_dev), &overrun_last, &overrun_acc);
+	fold(bus_errors_total(), &bus_err_last, &bus_err_acc);
+}
+
+/* can_start() that keeps the accumulated statistics across the driver's reset */
+static int controller_start(void)
+{
+	fold_controller_stats();
+	int err = can_start(can_dev);
+
+	overrun_last = can_stats_get_rx_overruns(can_dev);
+	bus_err_last = bus_errors_total();
+	return err;
+}
+
 static int apply_config(uint32_t new_bitrate, uint16_t new_sp, uint8_t new_mode)
 {
 	int err;
@@ -335,7 +370,7 @@ int canif_config(uint32_t new_bitrate, uint16_t new_sp, uint8_t new_mode)
 	if (err == 0) {
 		host_lost = false;
 	}
-	if (was_started && can_start(can_dev) == 0) {
+	if (was_started && controller_start() == 0) {
 		started = true;
 	}
 	atomic_set(&status_changed, 1);
@@ -377,7 +412,7 @@ int canif_set_filters(const uint8_t *entries, uint8_t count)
 int canif_start(void)
 {
 	if (!started) {
-		int err = can_start(can_dev);
+		int err = controller_start();
 
 		if (err != 0 && err != -EALREADY) {
 			LOG_ERR("can_start failed: %d", err);
@@ -455,7 +490,7 @@ void canif_host_lost(void)
 	}
 	apply_config(bitrate, sample_point, MODE_LISTEN_ONLY);
 	if (was_started) {
-		can_start(can_dev);
+		controller_start();
 	}
 	host_lost = true;
 	atomic_set(&status_changed, 1);
@@ -512,13 +547,6 @@ bool canif_status_changed(void)
 	return atomic_cas(&status_changed, 1, 0);
 }
 
-static uint32_t bus_errors_total(void)
-{
-	return can_stats_get_bit_errors(can_dev) + can_stats_get_stuff_errors(can_dev) +
-	       can_stats_get_crc_errors(can_dev) + can_stats_get_form_errors(can_dev) +
-	       can_stats_get_ack_errors(can_dev);
-}
-
 void canif_get_status(struct canif_status *out)
 {
 	enum can_state state = CAN_STATE_STOPPED;
@@ -534,16 +562,18 @@ void canif_get_status(struct canif_status *out)
 	out->bitrate = bitrate;
 	out->rx_frames = stats.rx_frames;
 	out->tx_frames = stats.tx_frames;
-	out->rx_overrun = can_stats_get_rx_overruns(can_dev) - overrun_base;
+	fold_controller_stats();
+	out->rx_overrun = overrun_acc;
 	out->rx_dropped = stats.rx_dropped;
 	out->tx_errors = stats.tx_errors;
-	out->bus_errors = bus_errors_total() - bus_err_base;
+	out->bus_errors = bus_err_acc;
 	out->gen_frames = stats.gen_frames;
 }
 
 void canif_reset_stats(void)
 {
 	memset(&stats, 0, sizeof(stats));
-	overrun_base = can_stats_get_rx_overruns(can_dev);
-	bus_err_base = bus_errors_total();
+	fold_controller_stats();
+	overrun_acc = 0;
+	bus_err_acc = 0;
 }
