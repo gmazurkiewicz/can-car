@@ -1,0 +1,3 @@
+#!/bin/sh
+# cx5diag MCP server (stdio). On the PC: claude mcp add cx5diag -- ssh unoq can-car/bin/cx5diag-mcp
+cd "$(dirname "$(readlink -f "$0")")/.." && exec python3 -m cx5diag.mcp_server "$@"

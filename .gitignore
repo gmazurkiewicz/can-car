@@ -4,3 +4,7 @@ __pycache__/
 
 # Vendor PDFs (download with docs/reference/uno-q/fetch.sh)
 docs/reference/**/*.pdf
+
+# cx5diag captures (bus logs) stay out of git
+data/captures/
+__pycache__/

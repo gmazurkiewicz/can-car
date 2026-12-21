@@ -437,7 +437,7 @@ The link test results are in section 5.2.
 Nothing open-source does Mazda dealer-level diagnostics over SocketCAN. FORScan supports Mazda
 well, but it is a closed Windows/Android tool for ELM327/J2534 adapters and cannot be used here. Mazda
 module addresses for the KF are **not taken from guesswork**: the discovery scan finds the request and
-response ID pairs on both buses, and the result is stored as a vehicle profile (`profiles/cx5-kf-2017.yaml`).
+response ID pairs on both buses, and the result is stored as a vehicle profile (`data/profiles/cx5-kf-2017.json`).
 
 ### 9.2 Examples of what the scripts look like
 
@@ -489,55 +489,96 @@ with can.Bus(interface="socketcan", channel="can0") as bus:
             pass                                               # ID not in the DBC
 ```
 
-All of these run unchanged against the NUCLEO adapter on a laptop.
+All of these run unchanged against the NUCLEO adapter on a laptop. They are not installed on the
+UNO Q (the image has no pip); `cx5diag` below needs none of them.
 
-### 9.3 cx5diag: the project's own layer
+### 9.3 cx5diag: the project's own layer (implemented)
 
-A Python package shared by every front end:
+A Python package in `cx5diag/` that uses the **standard library only**: kernel ISO-TP through
+`socket.CAN_ISOTP`, raw CAN through `socket.CAN_RAW`. It runs on the stock UNO Q image and on a PC
+with the NUCLEO adapter (`CX5DIAG_INTERFACE=can0`, from the repository root).
 
-- `bus.py`: opens `can0`/`can1`. It selects the bus through `canlink select` on the UNO Q and is a
-  no-op on the NUCLEO.
-- `obd2.py`: modes 01/02/03/04/07/09/0A, readiness, VIN, PID decoding.
-- `uds.py`: udsoncan wrappers, TesterPresent keep-alive, NRC handling (0x78 response pending).
-- `discovery.py`: ECU scan on both buses, writes the vehicle profile.
-- `dtc.py`: generic code descriptions, status byte decoding, freeze frames.
-- `capture.py`: logging to `candump -L` / BLF files with drop counters from `canlink stats`.
-- `safety.py`: the service allow-list (section 10).
+| Module          | Content                                                                          |
+|-----------------|----------------------------------------------------------------------------------|
+| `isotp.py`      | ISO-TP channel (8-byte padding); every `send()` passes `safety.check()`          |
+| `safety.py`     | service allow-list (section 10)                                                  |
+| `obd2.py`       | modes 01/03/07/09/0A, supported PIDs, readiness monitors, VIN, calibration IDs, PID decoders, functional ECU discovery |
+| `uds.py`        | small UDS client: sessions, 0x22, 0x19 02, 0x14; NRC 0x78 (pending) and 0x21 (busy) |
+| `dtc.py`        | J2012 code format, ISO 14229 status bits; no description tables yet              |
+| `discovery.py`  | TesterPresent probe over 0x700–0x7F7 on a raw socket, answers on any ID          |
+| `capture.py`    | candump-format log plus a per-ID summary (rate, last data, changing bytes)       |
+| `bus.py`        | bus health from canlinkd or `ip -details link`; `transmitting()` (below)          |
+| `profile.py`    | vehicle profile in `$CX5DIAG_DATA/profiles/` (default `data/`)                   |
+| `api.py`        | the operations, returning JSON-ready dicts; the only thing the CLI and MCP call  |
+| `__main__.py`   | CLI: `python3 -m cx5diag <command>`; commands health, info, status, dtc, pids, live, scan, modules, name, mdtc, ident, did, capture, clear |
+| `mcp_server.py` | MCP server (stdio), section 10                                                   |
+| `sim.py`        | simulated car: OBD PCM and TCM, UDS-only modules with NRC 0x78 and extended-session behaviour |
+
+**Listen-only by default.** On the UNO Q canlinkd keeps the controller listen-only, so the adapter
+never acknowledges or sends on the car's bus while it only sniffs. Every operation that sends runs
+inside `bus.transmitting()`, which switches canlinkd to normal mode for that operation and back to
+listen-only afterwards (if it was listen-only). With other adapters it does nothing.
+
+**Data.** The vehicle profile (modules found, their names and notes) is versioned in
+`data/profiles/`; captures go to `data/captures/` and stay out of git. On the board the data lives in
+`~/can-car/data`, which deployments never touch; `scripts/unoq-pull.sh` brings it into the repository.
+
+**Tests.** `cx5diag/tests/run.sh`: decoding and safety tests anywhere; the simulator tests need
+`vcan` and `can-isotp` and run in a private network namespace (`unshare -rn`) with their own `can0`,
+so they touch neither the real interface nor canlinkd. All 21 pass on the UNO Q.
 
 ## 10. AI agent
 
-The agent never sees raw frames. It calls **high-level tools** from `cx5diag`, and those return
-decoded JSON:
+The agent never sees raw frames. It calls the operations in `cx5diag.api` as MCP tools, and those
+return decoded JSON:
 
-| Tool                         | Purpose                                                       |
-|------------------------------|---------------------------------------------------------------|
-| `vehicle_info()`             | VIN, calibration IDs (mode 09)                                |
-| `scan_modules(bus)`          | discovery result / vehicle profile                            |
-| `read_dtcs(module)`          | DTC list with status bits and descriptions                    |
-| `read_freeze_frame(module, dtc)` | snapshot data                                             |
-| `read_live(pids, seconds)`   | sampled OBD2 PIDs with units                                  |
-| `read_did(module, did)`      | UDS 0x22, DIDs from an allow-list                             |
-| `capture(bus, seconds, filter)` | short capture, returns a summary (IDs, rates, decoded signals) |
-| `bus_health()`               | bus state, error counters, drops                              |
-| `clear_dtcs(module)`         | **needs confirmation from the user in the UI** before it runs |
+| Tool                     | Purpose                                                         |
+|--------------------------|-----------------------------------------------------------------|
+| `bus_health`             | bus state, error counters, frame counts, losses                 |
+| `vehicle_info`           | VIN, calibration IDs, ECUs answering OBD                        |
+| `obd_status`             | MIL, DTC count, readiness monitors                              |
+| `obd_dtcs`               | stored, pending and permanent DTCs of every OBD ECU             |
+| `supported_pids`, `live_data` | supported PIDs; sampled PIDs with units                    |
+| `scan_modules`           | discovery; updates the vehicle profile                          |
+| `modules`, `name_module` | the profile; name a module once identified                      |
+| `module_dtcs`            | UDS DTCs with status bits (falls back to the extended session)  |
+| `module_identification`, `read_did` | identification DIDs F187–F195; any DID (0x22 only reads) |
+| `capture`                | record traffic, return a per-ID summary                         |
+| `clear_dtcs`             | needs `confirm=true`, which the agent may set only after the user agreed |
 
-Safety is enforced in code (`safety.py`), not in the prompt:
+Safety is enforced in code (`safety.py`, checked in `IsoTp.send()` and before the discovery probe),
+not in the prompt:
 
-- Allowed services: 0x10 (default and extended session only), 0x19, 0x22, 0x3E, and OBD2 modes 01–0A.
-  0x14 is allowed only after user confirmation.
-- Blocked: 0x11 (reset), 0x27 (security access), 0x28 (communication control), 0x2E (write),
-  0x2F (I/O control), 0x31 (routines), 0x34–0x37 (download/upload), 0x85.
-- One active diagnostic session at a time; TesterPresent stops when the tool returns.
+- Allowed: OBD-II modes 01, 02, 03, 05, 06, 07, 09, 0A; UDS 0x10 (default and extended session only),
+  0x19, 0x22, 0x3E.
+- Needs confirmation: OBD mode 04 and UDS 0x14 (clear DTCs).
+- Everything else is refused, in particular 0x11 (reset), 0x27 (security access),
+  0x28 (communication control), 0x2E (write), 0x2F (I/O control), 0x31 (routines),
+  0x34–0x37 (download/upload), 0x3D, 0x85 and the programming session.
 
-Where the tools are exposed:
+### 10.1 Development: Claude Code on the PC
 
-- As an **MCP server** on the UNO Q, so Claude Code over SSH uses exactly the same tools during
-  development.
-- In a standalone agent loop on the board, with the Anthropic Python SDK and tool use, a Claude Sonnet
-  class model by default.
+The repository on the PC is the source of truth; the UNO Q only receives deployments. There is no
+checkout on the board. The MCP server runs on the board and Claude Code on the PC reaches it over SSH:
 
-Scans and captures work offline; the agent only adds interpretation when Wi-Fi is available. Every
-session (requests, responses, the agent's conclusions) is logged.
+```bash
+scripts/unoq-deploy.sh                                   # canlinkd, cx5diag, bin/ wrappers
+claude mcp add cx5diag -- ssh unoq can-car/bin/cx5diag-mcp
+```
+
+The server is written against the MCP stdio transport with the standard library (no pip on the
+board). Claude Code then has the diagnostic tools next to its usual SSH access for flashing, logs and
+fixes. A missing capability is added to `cx5diag`, tested against the simulator, deployed, then used:
+diagnostics are not written ad hoc in the car.
+
+In the car the laptop and the UNO Q share a network (phone hotspot or the laptop's Wi-Fi).
+
+### 10.2 Later: standalone (phase 3)
+
+An agent loop on the board (Anthropic API, tool use, the same `api` functions, no shell access) with
+a small web UI served to a phone on the hotspot: start a scan, read the report, confirm clearing DTCs.
+Scans and captures work offline; the agent only adds interpretation when online. Every session
+(requests, responses, conclusions) is logged.
 
 ## 11. Open items
 
@@ -557,9 +598,9 @@ session (requests, responses, the agent's conclusions) is logged.
 | Phase | Content                                                                              | Done when |
 |-------|--------------------------------------------------------------------------------------|-----------|
 | 0     | **Done** 2026-12-21: board discovery, flash, GDB and RTT from the PC over SSH, `vcan`/`can-isotp` via DKMS | flash, GDB and RTT work from scripts; `modprobe vcan` works |
-| 1     | `canlink` firmware (HS-CAN), `canlinkd` + `vcan`, link throughput test. **Bench part done** 2026-12-21: 0 drops up to ~18,400 frames/s at 4 Mbaud, TX in loopback, host watchdog | `candump can0` in the car |
-| 2     | `cx5diag`: OBD2, discovery scan, DTC reading; MS-CAN relay                            | vehicle profile for the KF with modules on both buses |
-| 3     | Agent: tools, safety gate, MCP server, standalone loop, web UI                        | agent produces a diagnosis report from a real scan |
+| 1     | `canlink` firmware (HS-CAN), `canlinkd` + `vcan`, link throughput test. **Bench part done** 2026-12-21: 0 drops up to ~18,400 frames/s at 4 Mbaud, TX in loopback, host watchdog; deployed as services (`can-car-vcan`, user `canlinkd`), recovers from an MCU reset | `candump can0` in the car |
+| 2     | `cx5diag`: OBD2, discovery scan, DTC reading, MCP server; MS-CAN relay. **Software done** 2026-12-21: tested against the simulator on the UNO Q, MCP over SSH works | vehicle profile for the KF with modules on both buses |
+| 3     | Standalone agent loop on the board, web UI for a phone                                | agent produces a diagnosis report from a real scan |
 | 4     | Options: SPI transport, kernel driver, MCP2515 for simultaneous capture, power from the car | as needed |
 
 ## 13. Repository layout
@@ -569,9 +610,8 @@ unoq/firmware/      Zephyr application "canlink" (board arduino_uno_q)
 unoq/canlinkd/      Linux daemon, canlink CLI, linktest.py, devtest.sh
 unoq/systemd/       unoq-mcu-boot, can-car-vcan (system), canlinkd (user)
 unoq/dkms/          out-of-tree vcan + can-isotp (DKMS)
-cx5diag/            Python package (shared with the NUCLEO setup)
-agent/              tool definitions, MCP server, agent loop
-profiles/           vehicle profiles produced by discovery
-dbc/                DBC files (opendbc Mazda, own additions)
-scripts/unoq-*.sh   flash, debug, RTT, deploy over SSH
+unoq/bin/           cx5diag and cx5diag-mcp wrappers (deployed to ~/can-car/bin)
+cx5diag/            diagnostics package, CLI, MCP server, simulator, tests
+data/profiles/      vehicle profiles (versioned); data/captures/ is gitignored
+scripts/unoq-*.sh   flash, RTT, deploy, pull data over SSH
 ```

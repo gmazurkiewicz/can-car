@@ -1,0 +1,3 @@
+#!/bin/sh
+# cx5diag CLI on the UNO Q (deployed to ~/can-car/bin by scripts/unoq-deploy.sh)
+cd "$(dirname "$(readlink -f "$0")")/.." && exec python3 -m cx5diag "$@"
