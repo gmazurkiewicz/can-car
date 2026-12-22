@@ -257,18 +257,79 @@ ssh unoq '~/can-car/canlinkd/linktest.py --rate 5000 --seconds 5'        # MCU -
 Both leave the real bus alone: the tests run against a simulated car in a private network
 namespace, and the link test uses the firmware's test generator.
 
-### 6. In the car
+### 6. In the car: wiring
 
 Transceiver on D4 (TX) and D5 (RX), 3.3 V, ground to OBD pin 5, 120 Ω terminator removed; HS-CAN
-on OBD pins 6/14; ignition on. Then on the board:
+on OBD pins 6/14; ignition on. The agent can then work in one of two places.
+
+### 7a. Agent on the PC (recommended while the software is new)
+
+Claude Code runs on the laptop, in this repository, and reaches the board two ways:
+
+- **MCP over SSH.** [`.mcp.json`](.mcp.json) at the repository root starts
+  `ssh unoq can-car/bin/cx5diag-mcp`, so the diagnostic tools (`bus_health`, `obd_dtcs`,
+  `live_data`, `freeze_frame`, `monitor_tests`, recording, module scan...) run on the board while the
+  agent runs on the PC.
+- **Plain SSH.** The same agent edits the code here and runs the scripts: deploy, flash, logs,
+  tests. A bug found in the car is fixed, tested and deployed in the same session.
+
+Setup:
+
+1. The laptop and the board on one network. In the car that is a phone hotspot or the laptop's own
+   hotspot; the board must know that Wi-Fi once (on the board:
+   `sudo nmcli device wifi connect <SSID> password <password>`). Check with `ssh unoq true`.
+2. Open Claude Code with this repository (`can-car/`) as its folder: the desktop app's Code tab, or
+   `claude` in a terminal. The first time, approve the `cx5diag` server from `.mcp.json`; `/mcp`
+   shows it connected. The SSH key must load without a passphrase prompt (`BatchMode=yes`), e.g.
+   from `ssh-agent`.
+3. Ask, for example: "Read `unoq/claude/CLAUDE.md` (car, rules, codes), then check `bus_health` and
+   read the DTCs." That file holds the car's context, which the board's agent loads automatically
+   and the PC's agent does not.
+
+The fix loop:
+
+```bash
+# 1. edit cx5diag/ or unoq/canlinkd/ on the PC
+# 2. deploy and run the tests on the board
+can-car/scripts/unoq-deploy.sh && ssh unoq '~/can-car/cx5diag/tests/run.sh'
+# 3. reconnect the MCP server: /mcp -> cx5diag -> Reconnect
+```
+
+Step 3 matters: the MCP server is a process started when the session connected, and it keeps
+running the old code until it is restarted. CLI commands over SSH
+(`ssh unoq '~/can-car/bin/cx5diag dtc'`) always run the deployed code.
+
+Useful while debugging:
+
+| What | Command |
+|------|---------|
+| Adapter and bus state | `ssh unoq '~/can-car/canlinkd/canlink status'` |
+| canlinkd log | `ssh unoq 'journalctl --user -u canlinkd -n 100'` |
+| Raw traffic | `ssh unoq 'timeout 5 candump -ta can0'` |
+| Firmware log | debug build, then `can-car/scripts/unoq-rtt.sh` (step 3) |
+| Drive logs and profile to the PC | `can-car/scripts/unoq-pull.sh` |
+
+Firmware changes go through step 3 as usual; flashing restarts the MCU, which canlinkd recovers from
+by itself.
+
+Safety is the same as on the board: the transmit lease, the frame gate and the TX guard are enforced
+by canlinkd and the firmware on the board, not by the agent, and clearing DTCs is not an MCP tool.
+Run the agent on the PC or on the board at a time, not both: only one can hold the transmit lease;
+the other gets "busy".
+
+### 7b. Agent on the board
+
+Once the tools are stable, the laptop is not needed. On the board (keyboard and screen, or one
+SSH login):
 
 ```bash
 cd ~/can-car && ~/.local/bin/claude
 ```
 
 The first time, accept the folder trust dialog and approve the `cx5diag` MCP server; the rules and
-the car's context are in `~/can-car/CLAUDE.md`. Without Claude, the same operations are
-`~/can-car/bin/cx5diag <command>` (`-h` for the list).
+the car's context are in `~/can-car/CLAUDE.md`, and the permissions in `~/can-car/.claude/` keep it
+to diagnostics (it cannot edit the deployed code, transmit raw frames or clear DTCs). Without Claude,
+the same operations are `~/can-car/bin/cx5diag <command>` (`-h` for the list).
 
 ### What to repeat after a change
 

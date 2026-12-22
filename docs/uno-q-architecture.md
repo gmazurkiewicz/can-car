@@ -607,9 +607,12 @@ The repository on the PC is the source of truth; the UNO Q only receives deploym
 checkout on the board. The MCP server runs on the board and Claude Code on the PC reaches it over SSH:
 
 ```bash
-scripts/unoq-deploy.sh                                   # canlinkd, cx5diag, bin/ wrappers
-claude mcp add cx5diag -- ssh unoq can-car/bin/cx5diag-mcp
+scripts/unoq-deploy.sh      # canlinkd, cx5diag, bin/ wrappers, Claude Code files for the board
 ```
+
+The repository's `.mcp.json` registers the server for Claude Code opened in the repository
+(`ssh -o BatchMode=yes unoq can-car/bin/cx5diag-mcp`). After a deploy the running server keeps the
+old code until it is reconnected (`/mcp`). Setup and the fix loop: README, *7a. Agent on the PC*.
 
 The server is written against the MCP stdio transport with the standard library (no pip on the
 board). Claude Code then has the diagnostic tools next to its usual SSH access for flashing, logs and
